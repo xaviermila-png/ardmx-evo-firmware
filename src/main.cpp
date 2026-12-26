@@ -80,6 +80,17 @@
                V71=N                                          -> consulta
                V71=N|v1|v2|v3|v4|t1|s1|t2|s2|t3|s3|t4|s4|nom  -> assigna
              Resposta sempre "v1|v2|v3|v4|t1|s1|t2|s2|t3|s3|t4|s4|nom".
+    V79      (v3) valors de canals consecutius d'UNA escena, sense passar per
+             la finestra de 3 sliders ni tocar transicions ni noms. Pensat per
+             a un element sencer (1 canal, RGB, RGBW...) i per arrossegar un
+             control en directe:
+               V79=canal|escena|v1|v2|...  (d'1 a 16 valors)
+             Si l'escena és l'activa, es veu a l'instant. Resposta amb els
+             valors desats, "canal|escena|v1|v2|...", o "ERROR" si el canal,
+             l'escena o el nombre de valors no són bons (i no es desa res).
+    V80-V82  (v3) xarxa de dispositius: què hi ha connectat, quins elements té
+             cada dispositiu, quins atributs té cada element i quin canal
+             governa cada atribut. Vegeu la secció "Xarxa de dispositius".
     V77      consulta/assignació massiva d'UN event explícit (0-9) — un so
              puntual (advertise) i/o un canal forçat a un valor en un moment
              concret del cicle, vegeu la secció "Events". Mateix patró que
@@ -143,8 +154,10 @@ constexpr int MAX_CANALS = 510;
 constexpr int CHANNEL_CHUNK_SIZE = 32;
 constexpr int CHANNEL_BUFFER_SIZE = 512;  // 16 * 32, cobreix MAX_CANALS amb marge
 constexpr int CHANNEL_CHUNK_COUNT = CHANNEL_BUFFER_SIZE / CHANNEL_CHUNK_SIZE;  // 16
-// Multiple de 3 (com l'ARDMX One) perquè els 3 sliders visibles puguin
-// avançar per grups sencers (Canal_1/2/3 += 3) sense mai sobrepassar-lo.
+// Des de la v3 el nombre de canals actius pot ser qualsevol (1-510), no cal
+// que sigui múltiple de 3. La finestra de 3 sliders (Canal_1/2/3, V01-V07)
+// només es conserva per a les pantalles v2 de l'app: si l'últim grup queda
+// incomplet, passa de numeroCanals com a molt en 2, sempre <= MAX_CANALS.
 constexpr int DEFAULT_NUMERO_CANALS = 102;  // valor inicial/de fàbrica
 
 constexpr uint32_t SAVE_DEBOUNCE_MS = 500;
@@ -156,7 +169,7 @@ constexpr int MAX_CHANNEL_NAME_LENGTH = 15;
 constexpr int MAX_PESSEBE_NAME_LENGTH = 96;
 constexpr int MAX_DESCRIPTION_LENGTH = 384;
 
-const char *FIRMWARE_VERSION_TEXT = "ARDMX EVO v2.2";
+const char *FIRMWARE_VERSION_TEXT = "ARDMX EVO v3.0";
 
 // PIN de connexió — opcional (String buida = desactivat, comportament de
 // sempre). Quan n'hi ha un, cap V/T es contesta ni s'aplica (V64, V73, V75
@@ -171,9 +184,10 @@ bool pinAuthenticated = false;
 // El JSON d'identificació (V64) ara inclou si cal PIN, així que ja no és
 // una constant fixa — es construeix a cada petició.
 String buildIdentifyJson() {
-  // L'app no llegeix aquest camp per l'EVO (només ho fa per distingir One v1
-  // de v2) — es bumpa igualment per simetria/debug amb l'altra placa.
-  String json = "{\"tipus\":\"ARDMX_EVO\",\"firmware\":\"2.2.0\",";
+  // El número major decideix quines pantalles obre l'app: 2 = les de sempre,
+  // 3 = les de la versió 3. Les apps fins a la 2.4.0 no miren aquest camp per
+  // l'EVO i obren les de sempre, que amb aquest firmware continuen anant bé.
+  String json = "{\"tipus\":\"ARDMX_EVO\",\"firmware\":\"3.0.0\",";
   json += "\"num_canals_max\":510,\"pin\":";
   json += (storedPin.length() > 0) ? "true" : "false";
   json += "}";
@@ -886,6 +900,85 @@ void markEventsDirty() {
   lastChangeMillis = millis();
 }
 
+// ---------------------------------------------------------------------------
+// Xarxa de dispositius (v3): dades
+//
+// Dispositiu: aparell de la xarxa DMX (número, adreça, canals, model, nom).
+// Element:    allò que volem que faci una cosa (una tira, un focus, un llum).
+// Atribut:    característica d'un element: I intensitat, R vermell, G verd,
+//             B blau, W blanc, E estroboscopi, X no determinat.
+//
+// La relació es guarda des del canal: per a cada canal DMX, quin atribut de
+// quin element de quin dispositiu governa. Els valors de les escenes i les
+// transicions continuen a canalsData[], i el nom d'un element és el nom del
+// seu primer canal: el motor del cicle i les pantalles v2 no canvien.
+// ---------------------------------------------------------------------------
+constexpr int MAX_DISPOSITIUS = 32;
+constexpr int MAX_NOM_DISPOSITIU = 24;
+constexpr int MAX_MODEL = 32;
+
+struct Dispositiu {
+  uint16_t adreca;  // 1-510; 0 = lloc lliure
+  uint16_t canals;
+  char model[MAX_MODEL + 1];  // codi del catàleg
+  char nom[MAX_NOM_DISPOSITIU + 1];
+};
+struct GovernCanal {
+  uint8_t dispositiu;  // 1-32; 0 = el canal no és de cap element
+  uint8_t element;     // 1-255, dins del dispositiu
+  char atribut;
+};
+Dispositiu dispositius[MAX_DISPOSITIUS];
+GovernCanal govern[CHANNEL_BUFFER_SIZE];
+uint32_t dispositiusPendents = 0;  // un bit per dispositiu
+uint32_t governPendent = 0;        // un bit per tros de 32 canals
+
+void loadXarxa() {
+  memset(dispositius, 0, sizeof(dispositius));
+  memset(govern, 0, sizeof(govern));
+  prefs.begin("ardmxevo", false);
+  for (int d = 0; d < MAX_DISPOSITIUS; d++) {
+    const String key = "dis" + String(d);
+    if (!prefs.isKey(key.c_str())) continue;
+    if (prefs.getBytes(key.c_str(), &dispositius[d], sizeof(Dispositiu)) != sizeof(Dispositiu)) {
+      memset(&dispositius[d], 0, sizeof(Dispositiu));
+    }
+  }
+  constexpr size_t mida = CHANNEL_CHUNK_SIZE * sizeof(GovernCanal);
+  for (int t = 0; t < CHANNEL_CHUNK_COUNT; t++) {
+    const String key = "gov" + String(t);
+    if (!prefs.isKey(key.c_str())) continue;
+    if (prefs.getBytes(key.c_str(), &govern[t * CHANNEL_CHUNK_SIZE], mida) != mida) {
+      memset(&govern[t * CHANNEL_CHUNK_SIZE], 0, mida);
+    }
+  }
+  prefs.end();
+}
+
+void saveXarxa() {
+  prefs.begin("ardmxevo", false);
+  for (int d = 0; d < MAX_DISPOSITIUS; d++) {
+    if (!(dispositiusPendents & (1UL << d))) continue;
+    const String key = "dis" + String(d);
+    if (dispositius[d].adreca == 0) {
+      if (prefs.isKey(key.c_str())) prefs.remove(key.c_str());
+    } else if (prefs.putBytes(key.c_str(), &dispositius[d], sizeof(Dispositiu)) != sizeof(Dispositiu)) {
+      Serial.printf("[NVS] ERROR desant el dispositiu %d\n", d + 1);
+    }
+  }
+  constexpr size_t mida = CHANNEL_CHUNK_SIZE * sizeof(GovernCanal);
+  for (int t = 0; t < CHANNEL_CHUNK_COUNT; t++) {
+    if (!(governPendent & (1UL << t))) continue;
+    const String key = "gov" + String(t);
+    if (prefs.putBytes(key.c_str(), &govern[t * CHANNEL_CHUNK_SIZE], mida) != mida) {
+      Serial.printf("[NVS] ERROR desant el govern dels canals (tros %d)\n", t);
+    }
+  }
+  prefs.end();
+  dispositiusPendents = 0;
+  governPendent = 0;
+}
+
 void loadBtName() {
   prefs.begin("ardmxevo", false);
   btDeviceName = prefs.isKey("btname") ? prefs.getString("btname", DEFAULT_BLUETOOTH_NAME)
@@ -1543,6 +1636,8 @@ void Escenes() {
   }
 }
 
+int ultimCanalXarxa();  // definida amb la xarxa de dispositius, més avall
+
 void AjustVolum() {
   if (V[16] != NivellVolum) {
     NivellVolum = Parametres.NivellVolum = (int)V[16];
@@ -1579,6 +1674,12 @@ void performFactoryReset() {
   markEventsDirty();
   saveEvents();
 
+  memset(dispositius, 0, sizeof(dispositius));
+  memset(govern, 0, sizeof(govern));
+  dispositiusPendents = 0xFFFFFFFFUL;
+  governPendent = (1UL << CHANNEL_CHUNK_COUNT) - 1;
+  saveXarxa();
+
   Serial.println(F("Reset de fàbrica complet."));
 
   InicialitzarPrograma();
@@ -1600,12 +1701,10 @@ void ConfiguracioParametres() {
     markParamsDirty();
   }
 
-  const int valorEntrada = constrain((int)V[40], 1, MAX_CANALS);
-  int novesCanals = valorEntrada;
-  if (novesCanals % 3 != 0) {
-    novesCanals = ((novesCanals / 3) + 1) * 3;
-    if (novesCanals > MAX_CANALS) novesCanals = MAX_CANALS;
-  }
+  // v3: es respecta el nombre exacte, sense arrodonir a múltiple de 3.
+  // No pot quedar per sota de l'últim canal que fa servir un dispositiu.
+  const int novesCanals = max((int)constrain((int)V[40], 1, MAX_CANALS), ultimCanalXarxa());
+  if (V[40] != novesCanals) V[40] = novesCanals;
   if (novesCanals != numeroCanals) {
     numeroCanals = Parametres.NumeroCanals = novesCanals;
     V[40] = numeroCanals;
@@ -1751,7 +1850,10 @@ void handleDescriptionChange(const String &rawInput) {
 void handleChannelBulk(const String &rawInput) {
   const int firstPipe = rawInput.indexOf('|');
   const int channel = constrain(
-      (firstPipe == -1 ? rawInput : rawInput.substring(0, firstPipe)).toInt(), 1, numeroCanals);
+      (firstPipe == -1 ? rawInput : rawInput.substring(0, firstPipe)).toInt(), 1, MAX_CANALS);
+  // MAX_CANALS i no numeroCanals: amb un total que no és múltiple de 3, les
+  // pantalles v2 poden editar 1 o 2 canals per sobre del total. Limitar-ho a
+  // numeroCanals escriuria aquella edició a sobre de l'últim canal bo.
 
   if (firstPipe != -1) {
     String rest = rawInput.substring(firstPipe + 1);
@@ -1801,6 +1903,438 @@ void handleChannelBulk(const String &rawInput) {
   }
   reply += "|" + String(channelNames[channel - 1]);
   replyText(71, reply.c_str());
+}
+
+// V79 (v3): assigna els valors de canals consecutius en una escena. Vegeu el
+// mapa de V[] a la capçalera. Tot o res: si alguna dada no és bona, no es
+// desa cap valor.
+constexpr int MAX_VALORS_V79 = 16;
+
+// Enter sense signe i sense res més; -1 si no ho és. String::toInt() tornaria
+// 0 per a un text buit o dolent, i aquí un 0 apagaria un llum.
+int llegirEnter(const String &text) {
+  if (text.length() == 0 || text.length() > 3) return -1;
+  int n = 0;
+  for (unsigned int i = 0; i < text.length(); i++) {
+    const char c = text.charAt(i);
+    if (c < '0' || c > '9') return -1;
+    n = n * 10 + (c - '0');
+  }
+  return n;
+}
+
+void handleChannelValues(const String &rawInput) {
+  int camps[2 + MAX_VALORS_V79];
+  int n = 0;
+  int inici = 0;
+  bool be = true;
+  while (be) {
+    const int p = rawInput.indexOf('|', inici);
+    const String camp = (p == -1) ? rawInput.substring(inici) : rawInput.substring(inici, p);
+    if (n >= 2 + MAX_VALORS_V79) {
+      be = false;
+      break;
+    }
+    camps[n] = llegirEnter(camp);
+    if (camps[n] < 0) be = false;
+    if (n >= 2 && camps[n] > 255) be = false;
+    n++;
+    if (p == -1) break;
+    inici = p + 1;
+  }
+
+  const int quants = n - 2;
+  if (!be || quants < 1 || camps[0] < 1 || camps[0] + quants - 1 > numeroCanals ||
+      camps[1] < 1 || camps[1] > 4) {
+    replyText(79, "ERROR");
+    return;
+  }
+
+  const int primer0 = camps[0] - 1;
+  const int escenaIndex = camps[1] - 1;
+  bool tocaSliders = false;
+  for (int k = 0; k < quants; k++) {
+    const int i = primer0 + k;
+    canalsData[i].valors[escenaIndex] = (uint8_t)camps[2 + k];
+    if (escenaIndex == EscenaActiva - 1) enviarCanalEscena(i, escenaIndex);
+    markCanalsDirty(i);
+    if (i + 1 >= Canal_1 && i + 1 <= Canal_3) tocaSliders = true;
+  }
+  // Mateix motiu que a handleChannelBulk(): si no es refresca V[1-3],
+  // Escenes() hi veuria un slider mogut i tornaria a posar el valor antic.
+  if (tocaSliders) RecuperarValorsCanals();
+
+  String reply = String(camps[0]) + "|" + String(camps[1]);
+  for (int k = 0; k < quants; k++) {
+    reply += "|" + String((int)canalsData[primer0 + k].valors[escenaIndex]);
+  }
+  replyText(79, reply.c_str());
+}
+
+// ---------------------------------------------------------------------------
+// Xarxa de dispositius (v3): protocol
+//
+//   V80=?                             -> números dels dispositius, "1,2,5"
+//   V80=n                             -> "n|adreça|canals|model|nom", o "n|0"
+//   V80=n|adreça|canals|model|nom     -> crea o canvia el dispositiu n (1-32)
+//   V80=n|0                           -> el treu, amb elements i valors
+//   V81=n                             -> "n|1,2,3": elements del dispositiu n
+//   V81=n|e                           -> "n|e|nom|R:1|G:2|B:3"
+//   V81=n|e|nom|R:1|G:2|B:3           -> crea o canvia l'element e. El número
+//                                        de cada atribut és el canal dins del
+//                                        dispositiu, comptant des de l'1
+//   V81=n|e|                          -> treu l'element
+//   V82=n|e|escena                    -> "n|e|escena|R:255|G:0|B:40"
+//   V82=n|e|escena|R:255|G:0          -> canvia aquests atributs. Si és
+//                                        l'escena activa, es veu a l'instant
+//
+// Tot el que assigna respon igual que la consulta, amb el que ha quedat
+// desat. Si alguna dada no és bona no es canvia res i respon "ERROR|motiu".
+//
+// Canviar l'adreça d'un dispositiu se n'emporta els elements, els noms, els
+// valors i les transicions. Els events (V77) van per número de canal i no es
+// mouen.
+// ---------------------------------------------------------------------------
+constexpr int MAX_CAMPS_XARXA = 20;
+
+int separaCamps(const String &text, String *camps, int maxim) {
+  int n = 0;
+  int inici = 0;
+  while (n < maxim) {
+    const int p = text.indexOf('|', inici);
+    camps[n++] = (p == -1) ? text.substring(inici) : text.substring(inici, p);
+    if (p == -1) return n;
+    inici = p + 1;
+  }
+  return -1;  // massa camps
+}
+
+void replyError(int index, const char *motiu) {
+  const String text = String("ERROR|") + motiu;
+  replyText(index, text.c_str());
+}
+
+// Marca un tros sencer de canals com a pendent de desar, sense passar per
+// markCanalsDirty()/markNamesDirty() canal a canal (escriuen pel port sèrie).
+void marcaCanalsPendents(int primer0, int quants) {
+  if (quants < 1) return;
+  for (int t = primer0 / CHANNEL_CHUNK_SIZE; t <= (primer0 + quants - 1) / CHANNEL_CHUNK_SIZE; t++) {
+    canalsChunkDirty[t] = true;
+    namesChunkDirty[t] = true;
+    governPendent |= 1UL << t;
+  }
+  canalsDirty = true;
+  namesDirty = true;
+  lastChangeMillis = millis();
+}
+
+void mostraEscenaActiva(int primer0, int quants) {
+  for (int i = primer0; i < primer0 + quants; i++) enviarCanalEscena(i, EscenaActiva - 1);
+  RecuperarValorsCanals();  // els sliders v2 poden mirar aquests canals
+}
+
+void buidaCanals(int primer0, int quants) {
+  if (quants < 1) return;
+  memset(&canalsData[primer0], 0, quants * sizeof(CanalData));
+  memset(&govern[primer0], 0, quants * sizeof(GovernCanal));
+  memset(&channelNames[primer0], 0, quants * sizeof(channelNames[0]));
+  marcaCanalsPendents(primer0, quants);
+}
+
+int ultimCanalXarxa() {
+  int ultim = 0;
+  for (int d = 0; d < MAX_DISPOSITIUS; d++) {
+    if (dispositius[d].adreca > 0) {
+      ultim = max(ultim, (int)dispositius[d].adreca + (int)dispositius[d].canals - 1);
+    }
+  }
+  return ultim;
+}
+
+void responDispositiu(int n) {
+  const Dispositiu &d = dispositius[n - 1];
+  String reply = String(n) + "|" + String((int)d.adreca);
+  if (d.adreca > 0) {
+    reply += "|" + String((int)d.canals) + "|" + String(d.model) + "|" + String(d.nom);
+  }
+  replyText(80, reply.c_str());
+}
+
+void responLlistaDispositius() {
+  String reply = "";
+  for (int d = 0; d < MAX_DISPOSITIUS; d++) {
+    if (dispositius[d].adreca == 0) continue;
+    if (reply.length() > 0) reply += ",";
+    reply += String(d + 1);
+  }
+  replyText(80, reply.c_str());
+}
+
+void handleDispositiu(const String &rawInput) {
+  String camps[MAX_CAMPS_XARXA];
+  const int quants = separaCamps(rawInput, camps, MAX_CAMPS_XARXA);
+  const int n = quants > 0 ? llegirEnter(camps[0]) : -1;
+  if (n < 1 || n > MAX_DISPOSITIUS) {
+    replyError(80, "dispositiu");
+    return;
+  }
+  if (quants == 1) {
+    responDispositiu(n);
+    return;
+  }
+
+  Dispositiu &d = dispositius[n - 1];
+  const int adreca = llegirEnter(camps[1]);
+
+  if (quants == 2 && adreca == 0) {
+    if (d.adreca > 0) {
+      const int primer0 = d.adreca - 1;
+      const int canals = d.canals;
+      buidaCanals(primer0, canals);
+      memset(&d, 0, sizeof(d));
+      dispositiusPendents |= 1UL << (n - 1);
+      mostraEscenaActiva(primer0, canals);
+    }
+    responDispositiu(n);
+    return;
+  }
+
+  const int canals = quants == 5 ? llegirEnter(camps[2]) : -1;
+  if (adreca < 1 || canals < 1 || adreca + canals - 1 > MAX_CANALS) {
+    replyError(80, "canals");
+    return;
+  }
+  for (int o = 0; o < MAX_DISPOSITIUS; o++) {
+    const Dispositiu &x = dispositius[o];
+    if (o == n - 1 || x.adreca == 0) continue;
+    if (adreca <= x.adreca + x.canals - 1 && x.adreca <= adreca + canals - 1) {
+      const String motiu = "trepitja|" + String(o + 1);
+      replyError(80, motiu.c_str());
+      return;
+    }
+  }
+
+  if (d.adreca > 0) {
+    const int vell0 = d.adreca - 1;
+    const int nou0 = adreca - 1;
+    const int comuns = min((int)d.canals, canals);
+    if (canals < d.canals) {
+      buidaCanals(vell0 + canals, d.canals - canals);
+      mostraEscenaActiva(vell0 + canals, d.canals - canals);
+    }
+    if (nou0 != vell0) {
+      // memmove: els dos blocs es poden trepitjar (moure un sol canal).
+      memmove(&canalsData[nou0], &canalsData[vell0], comuns * sizeof(CanalData));
+      memmove(&govern[nou0], &govern[vell0], comuns * sizeof(GovernCanal));
+      memmove(&channelNames[nou0], &channelNames[vell0], comuns * sizeof(channelNames[0]));
+      marcaCanalsPendents(nou0, comuns);
+      // El que queda enrere i no és del bloc nou, es buida.
+      for (int i = vell0; i < vell0 + comuns; i++) {
+        if (i < nou0 || i >= nou0 + comuns) buidaCanals(i, 1);
+      }
+      mostraEscenaActiva(vell0, comuns);
+    }
+  }
+
+  d.adreca = adreca;
+  d.canals = canals;
+  memset(d.model, 0, sizeof(d.model));
+  memset(d.nom, 0, sizeof(d.nom));
+  sanitizeText(camps[3], MAX_MODEL).toCharArray(d.model, sizeof(d.model));
+  sanitizeText(camps[4], MAX_NOM_DISPOSITIU).toCharArray(d.nom, sizeof(d.nom));
+  dispositiusPendents |= 1UL << (n - 1);
+  lastChangeMillis = millis();
+
+  // Els canals que s'envien han d'arribar fins a l'últim dispositiu. Es toca
+  // també V[40]: si no, ConfiguracioParametres() ho desfaria.
+  if (ultimCanalXarxa() > numeroCanals) {
+    numeroCanals = Parametres.NumeroCanals = ultimCanalXarxa();
+    V[40] = numeroCanals;
+    markParamsDirty();
+  }
+  mostraEscenaActiva(adreca - 1, canals);
+  responDispositiu(n);
+}
+
+// Primer canal (0-based) de l'element, o -1 si no existeix.
+int primerCanalElement(int n, int e) {
+  const Dispositiu &d = dispositius[n - 1];
+  for (int i = d.adreca - 1; i < d.adreca - 1 + d.canals; i++) {
+    if (govern[i].dispositiu == n && govern[i].element == e) return i;
+  }
+  return -1;
+}
+
+void responElement(int n, int e) {
+  const Dispositiu &d = dispositius[n - 1];
+  const int primer = primerCanalElement(n, e);
+  String reply = String(n) + "|" + String(e) + "|";
+  if (primer >= 0) {
+    reply += channelNames[primer];
+    for (int i = primer; i < d.adreca - 1 + d.canals; i++) {
+      if (govern[i].dispositiu != n || govern[i].element != e) continue;
+      reply += "|";
+      reply += govern[i].atribut;
+      reply += ":" + String(i - (d.adreca - 1) + 1);
+    }
+  }
+  replyText(81, reply.c_str());
+}
+
+bool atributConegut(char c) {
+  return c == 'I' || c == 'R' || c == 'G' || c == 'B' || c == 'W' || c == 'E' || c == 'X';
+}
+
+// "R:12" -> atribut 'R', numero 12. false si no té aquesta forma.
+bool llegirAtribut(const String &text, char &atribut, int &numero) {
+  if (text.length() < 3 || text.charAt(1) != ':') return false;
+  atribut = text.charAt(0);
+  numero = llegirEnter(text.substring(2));
+  return atributConegut(atribut) && numero >= 0;
+}
+
+void handleElement(const String &rawInput) {
+  String camps[MAX_CAMPS_XARXA];
+  const int quants = separaCamps(rawInput, camps, MAX_CAMPS_XARXA);
+  const int n = quants > 0 ? llegirEnter(camps[0]) : -1;
+  if (n < 1 || n > MAX_DISPOSITIUS || dispositius[n - 1].adreca == 0) {
+    replyError(81, "dispositiu");
+    return;
+  }
+  const Dispositiu &d = dispositius[n - 1];
+  const int base0 = d.adreca - 1;
+
+  if (quants == 1) {
+    String reply = String(n) + "|";
+    bool primer = true;
+    for (int e = 1; e <= 255; e++) {
+      if (primerCanalElement(n, e) < 0) continue;
+      if (!primer) reply += ",";
+      reply += String(e);
+      primer = false;
+    }
+    replyText(81, reply.c_str());
+    return;
+  }
+
+  const int e = llegirEnter(camps[1]);
+  if (e < 1 || e > 255) {
+    replyError(81, "element");
+    return;
+  }
+  if (quants == 2) {
+    responElement(n, e);
+    return;
+  }
+
+  // Es comprova tot abans de tocar res.
+  const int quantsAtributs = quants - 3;
+  char atributs[MAX_CAMPS_XARXA];
+  int canals[MAX_CAMPS_XARXA];
+  int primer0 = MAX_CANALS;
+  for (int k = 0; k < quantsAtributs; k++) {
+    if (!llegirAtribut(camps[3 + k], atributs[k], canals[k])) {
+      replyError(81, "atribut");
+      return;
+    }
+    if (canals[k] < 1 || canals[k] > d.canals) {
+      replyError(81, "canal");
+      return;
+    }
+    for (int j = 0; j < k; j++) {
+      if (canals[j] == canals[k] || (atributs[j] == atributs[k] && atributs[k] != 'X')) {
+        replyError(81, "repetit");
+        return;
+      }
+    }
+    const GovernCanal &g = govern[base0 + canals[k] - 1];
+    if (g.dispositiu != 0 && g.element != e) {
+      const String motiu = "ocupat|" + String((int)g.element);
+      replyError(81, motiu.c_str());
+      return;
+    }
+    primer0 = min(primer0, base0 + canals[k] - 1);
+  }
+
+  for (int i = base0; i < base0 + d.canals; i++) {
+    if (govern[i].dispositiu != n || govern[i].element != e) continue;
+    memset(&govern[i], 0, sizeof(GovernCanal));
+    memset(channelNames[i], 0, sizeof(channelNames[i]));
+  }
+  for (int k = 0; k < quantsAtributs; k++) {
+    GovernCanal &g = govern[base0 + canals[k] - 1];
+    g.dispositiu = n;
+    g.element = e;
+    g.atribut = atributs[k];
+    memset(channelNames[base0 + canals[k] - 1], 0, sizeof(channelNames[0]));
+  }
+  if (quantsAtributs > 0) {
+    sanitizeText(camps[2], MAX_CHANNEL_NAME_LENGTH)
+        .toCharArray(channelNames[primer0], MAX_CHANNEL_NAME_LENGTH + 1);
+  }
+  marcaCanalsPendents(base0, d.canals);
+  responElement(n, e);
+}
+
+void handleEstatElement(const String &rawInput) {
+  String camps[MAX_CAMPS_XARXA];
+  const int quants = separaCamps(rawInput, camps, MAX_CAMPS_XARXA);
+  const int n = quants >= 3 ? llegirEnter(camps[0]) : -1;
+  const int e = quants >= 3 ? llegirEnter(camps[1]) : -1;
+  const int escena = quants >= 3 ? llegirEnter(camps[2]) : -1;
+  if (n < 1 || n > MAX_DISPOSITIUS || dispositius[n - 1].adreca == 0) {
+    replyError(82, "dispositiu");
+    return;
+  }
+  if (e < 1 || e > 255 || primerCanalElement(n, e) < 0) {
+    replyError(82, "element");
+    return;
+  }
+  if (escena < 1 || escena > 4) {
+    replyError(82, "escena");
+    return;
+  }
+
+  const int base0 = dispositius[n - 1].adreca - 1;
+  const int fi0 = base0 + dispositius[n - 1].canals;
+  int canal0[MAX_CAMPS_XARXA];
+  int valors[MAX_CAMPS_XARXA];
+  for (int k = 3; k < quants; k++) {
+    char atribut;
+    if (!llegirAtribut(camps[k], atribut, valors[k]) || valors[k] > 255) {
+      replyError(82, "atribut");
+      return;
+    }
+    canal0[k] = -1;
+    for (int i = base0; i < fi0 && canal0[k] < 0; i++) {
+      if (govern[i].dispositiu == n && govern[i].element == e && govern[i].atribut == atribut) {
+        canal0[k] = i;
+      }
+    }
+    if (canal0[k] < 0) {
+      replyError(82, "atribut");
+      return;
+    }
+  }
+  for (int k = 3; k < quants; k++) {
+    canalsData[canal0[k]].valors[escena - 1] = (uint8_t)valors[k];
+    canalsChunkDirty[canal0[k] / CHANNEL_CHUNK_SIZE] = true;
+    if (escena == EscenaActiva) enviarCanalEscena(canal0[k], escena - 1);
+  }
+  if (quants > 3) {
+    canalsDirty = true;
+    lastChangeMillis = millis();
+    RecuperarValorsCanals();
+  }
+
+  String reply = String(n) + "|" + String(e) + "|" + String(escena);
+  for (int i = base0; i < fi0; i++) {
+    if (govern[i].dispositiu != n || govern[i].element != e) continue;
+    reply += "|";
+    reply += govern[i].atribut;
+    reply += ":" + String((int)canalsData[i].valors[escena - 1]);
+  }
+  replyText(82, reply.c_str());
 }
 
 // V77: consulta o assignació massiva d'UN event explícit (0-9), mateix
@@ -1888,6 +2422,9 @@ void handleRequest(int index) {
       replyText(index, channelNames[channel - 1]);
       break;
     }
+    case 80:
+      responLlistaDispositius();
+      break;
     case 68:
       replyText(68, pessebeName.c_str());
       break;
@@ -1938,6 +2475,14 @@ void processFrame(const String &body) {
     handleDescriptionChange(rhs);
   } else if (index == 71) {
     handleChannelBulk(rhs);
+  } else if (index == 79) {
+    handleChannelValues(rhs);
+  } else if (index == 80) {
+    handleDispositiu(rhs);
+  } else if (index == 81) {
+    handleElement(rhs);
+  } else if (index == 82) {
+    handleEstatElement(rhs);
   } else if (index == 77) {
     handleEventBulk(rhs);
   } else if (index == 78) {
@@ -2061,6 +2606,7 @@ void setup() {
   loadCanals();
   loadNames();
   loadEvents();
+  loadXarxa();
   loadBtName();
   loadPin();
 
@@ -2205,6 +2751,8 @@ void loop() {
     saveNames();
   } else if (eventsDirty && millis() - lastChangeMillis > SAVE_DEBOUNCE_MS) {
     saveEvents();
+  } else if ((dispositiusPendents || governPendent) && millis() - lastChangeMillis > SAVE_DEBOUNCE_MS) {
+    saveXarxa();
   }
 
   // Enviament DMX limitat en freqüència

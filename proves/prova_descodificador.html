@@ -1,0 +1,72 @@
+<!DOCTYPE html>
+<html lang="ca"><head><meta charset="utf-8"><title>EVO v3: prova del descodificador</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#17112a);--ink:light-dark(#221a33,#f1ecfb);--dim:light-dark(#655e7a,#b3a9cc);--soft:light-dark(#efeafb,#261d42);--line:light-dark(#c9bde8,#4a3c74);--p:light-dark(#5e35b1,#b79df0);--onp:light-dark(#fff,#1c1236);--bad:light-dark(#a8321a,#ffa78f)}
+*{box-sizing:border-box}body{margin:0 auto;max-width:640px;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+h1{font-size:22px;line-height:1.2;margin:0}h2{font-size:18px;margin:26px 0 8px}p{margin:4px 0 12px}.dim,small{color:var(--dim)}small{font-size:14px}
+button,input{font:inherit;color:inherit}button{min-height:48px;border-radius:24px;border:1px solid var(--line);background:none;padding:0 20px;font-weight:600;cursor:pointer}
+button.p{background:var(--p);color:var(--onp);border-color:var(--p)}button:disabled{opacity:.5;cursor:default}:focus-visible{outline:3px solid var(--p);outline-offset:2px}
+.row{display:flex;gap:12px;align-items:end;flex-wrap:wrap}label{display:block}
+input[type=number],input[type=text]{min-height:48px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:0 12px;width:100%}
+.g{background:var(--soft);border-radius:14px;padding:14px;margin-bottom:12px}.g .cap{display:flex;gap:12px;align-items:center}.g .cap input[type=text]{flex:1;min-width:0;font-weight:600}
+input[type=color]{width:56px;height:48px;border:0;padding:0;background:none;flex:none}
+.at{display:grid;grid-template-columns:78px minmax(0,1fr) 40px;gap:8px;align-items:center;min-height:44px}.at output{text-align:right;font-variant-numeric:tabular-nums}input[type=range]{width:100%;height:36px;accent-color:var(--p);margin:0}
+#msg{font-weight:600;min-height:24px;margin:12px 0}#msg.bad{color:var(--bad)}
+table{width:100%;border-collapse:collapse;font-size:15px}td,th{text-align:left;padding:7px 8px 7px 0;border-bottom:1px solid var(--line);font-weight:400}th{color:var(--dim)}td:first-child{font-variant-numeric:tabular-nums}
+pre{font-size:12px;white-space:pre-wrap;word-break:break-all;max-height:220px;overflow:auto;background:var(--soft);padding:10px;border-radius:10px}summary{cursor:pointer;min-height:44px;padding-top:10px}[hidden]{display:none!important}
+</style></head><body>
+<h1>Prova del descodificador</h1><p class="dim">12 canals, 4 grups RGB. Per a un ARDMX EVO v3 de taller.</p>
+<button class="p" id="con">Connecta amb l’EVO</button>
+<div id="msg" role="status"></div>
+<div id="pinb" hidden class="row"><label style="flex:1">PIN de l’EVO<input id="pin" type="text" inputmode="numeric" maxlength="4" autocomplete="off"></label><button id="pinok">Entra</button></div>
+<main id="m" hidden>
+<h2>El dispositiu</h2>
+<div class="row"><label style="width:150px">Adreça DMX<input id="adr" type="number" min="1" max="499" value="1"></label><button class="p" id="posa">Afegeix el descodificador</button><button id="treu" hidden>Treu-lo</button></div>
+<p class="dim" id="avis" style="margin-top:10px">Posa la mateixa adreça al descodificador.</p>
+<div id="els" hidden><h2>Els elements</h2><div id="gr"></div>
+<h2>Què ha entès l’EVO</h2><p class="dim">Això ho diu l’EVO, no la pàgina.</p><button id="llegeix">Torna-ho a llegir</button><table id="tau"></table></div>
+</main>
+<details><summary>Missatges amb l’EVO</summary><pre id="log"></pre></details>
+<script>
+const $=i=>document.getElementById(i),SRV='74fdf89b-a063-48f4-837d-03462d2b3687',WR='c7e05764-94cb-4a2f-8cd4-4751163c58ad',NT='dd2a9ece-4964-4f42-b986-36719d38b2a3';
+const D=1,MODEL='descodificador-generic-12',NOM={I:'Intensitat',R:'Vermell',G:'Verd',B:'Blau',W:'Blanc',E:'Estroboscopi',X:'No determinat'},ERR={trepitja:'Trepitja els canals d’un altre dispositiu.',canals:'Aquesta adreça no és bona: ha de ser de l’1 al 499.',ocupat:'Aquest canal ja és d’un altre element.'};
+let wr=null,buf='',espera=null,cua=Promise.resolve(),E=[],dev=null,gen=0;
+const log=t=>{$('log').textContent=(t+'\n'+$('log').textContent).slice(0,6000)};
+const msg=(t,b)=>{$('msg').textContent=t;$('msg').className=b?'bad':''};
+function rep(ev){buf+=new TextDecoder().decode(ev.target.value);let a;while((a=buf.indexOf('$'))>=0){const f=buf.slice(buf.lastIndexOf('!',a)+1,a);buf=buf.slice(a+1);log('← '+f);const q=f.indexOf('=');if(espera&&f.slice(0,q)==espera.v){const e=espera;espera=null;clearTimeout(e.t);e.ok(f.slice(q+1))}}}
+async function envia(t){if(!wr)throw Error('No hi ha connexió amb l’EVO.');log('→ '+t);const b=new TextEncoder().encode(t);for(let i=0;i<b.length;i+=180)await wr.writeValueWithResponse(b.slice(i,i+180))}
+function demana(v,x){const g=gen,p=cua.then(async()=>{if(g!=gen)throw Error('S’ha tallat la connexió.');let r;const s=new Promise((ok,no)=>{r={v:'V'+v,ok,no,t:setTimeout(()=>{if(espera==r)espera=null;no(Error('L’EVO no ha respost.'))},3000)}});s.catch(()=>{});espera=r;try{await envia(`!V${v}=${x}$`)}catch(e){clearTimeout(r.t);if(espera==r)espera=null;throw e}return s});cua=p.catch(()=>{});return p}
+async function mana(v,x){const r=await demana(v,x);if(r.startsWith('ERROR')){const k=r.split('|')[1];throw Error(ERR[k]||'L’EVO ho ha rebutjat: '+(k||'error')+'.')}return r}
+const prova=f=>async()=>{try{await f()}catch(e){if(e.name!='NotFoundError')msg(e.message,1)}};
+$('con').onclick=prova(async()=>{
+ if(dev?.gatt.connected){dev.gatt.disconnect();return}
+ if(!navigator.bluetooth)throw Error('Aquest navegador no té Bluetooth. Obre la pàgina amb Chrome, a l’ordinador o en un Android.');
+ dev=await navigator.bluetooth.requestDevice({filters:[{services:[SRV]}]});dev.ongattserverdisconnected=()=>{gen++;wr=null;buf='';if(espera){clearTimeout(espera.t);espera.no(Error('S’ha tallat la connexió.'));espera=null}$('m').hidden=$('pinb').hidden=true;$('con').textContent='Connecta amb l’EVO';msg('Desconnectat.')};
+ msg('Connectant…');const s=await(await dev.gatt.connect()).getPrimaryService(SRV),n=await s.getCharacteristic(NT);wr=await s.getCharacteristic(WR);n.oncharacteristicvaluechanged=rep;await n.startNotifications();$('con').textContent='Desconnecta';
+ const id=JSON.parse(await demana(64,'?'));if(id.tipus!='ARDMX_EVO'||parseInt(id.firmware)<3){dev.gatt.disconnect();throw Error(`Això és un ${id.tipus} amb firmware ${id.firmware}. La prova necessita un EVO v3.`)}
+ if(id.pin){$('pinb').hidden=false;msg('Aquest EVO demana PIN.');return}await entra()});
+$('pinok').onclick=prova(async()=>{if(await demana(73,$('pin').value)!='OK')throw Error('El PIN no és bo.');$('pin').value='';$('pinb').hidden=true;await entra()});
+async function entra(){await envia('!V11=7$!V50=5$');$('m').hidden=false;await llegeix();msg('Connectat a '+(dev.name||'l’EVO')+'.')}
+async function llegeix(){
+ const d=(await mana(80,D)).split('|'),hi=d[1]!='0',seu=hi&&d[3]==MODEL;E=[];
+ $('treu').hidden=!seu;$('posa').disabled=hi&&!seu;$('posa').textContent=seu?'Canvia l’adreça':'Afegeix el descodificador';$('els').hidden=!seu;
+ if(hi&&!seu)throw Error('El dispositiu 1 d’aquest EVO és una altra cosa. No el toco.');
+ if(!seu)return;$('adr').value=d[1];
+ for(const e of(await mana(81,D)).split('|')[1].split(',').filter(Boolean)){const x=(await mana(81,D+'|'+e)).split('|'),v=Object.fromEntries((await mana(82,`${D}|${e}|1`)).split('|').slice(3).map(k=>k.split(':')));E.push({e,nom:x[2],a:x.slice(3).map(k=>{const[t,c]=k.split(':');return{t,c:+c,v:+v[t]}})})}
+ pinta(+d[1])}
+const esc=t=>t.replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';'),hex=x=>'#'+x.a.map(a=>a.v.toString(16).padStart(2,'0')).join('');
+function pinta(adr){
+ $('gr').innerHTML=E.map((x,i)=>`<div class="g"><div class="cap"><input type="color" data-c="${i}" value="${hex(x)}" aria-label="Color de ${esc(x.nom)}"><input type="text" maxlength="15" data-n="${i}" value="${esc(x.nom)}" aria-label="Nom de l’element ${i+1}"></div>${x.a.map((a,k)=>`<label class="at"><span>${NOM[a.t]}</span><input type="range" max="255" value="${a.v}" data-v="${i},${k}"><output>${a.v}</output></label>`).join('')}</div>`).join('');taula(adr)}
+function taula(adr){adr=adr||+$('adr').value;$('tau').innerHTML='<tr><th>Canal DMX</th><th>Element</th><th>Atribut</th><th>Valor</th></tr>'+E.flatMap(x=>x.a.map(a=>`<tr><td>${adr+a.c-1}</td><td>${esc(x.nom)}</td><td>${NOM[a.t]}</td><td>${a.v}</td></tr>`)).join('')}
+$('posa').onclick=prova(async()=>{const a=+$('adr').value;if(!Number.isInteger(a)||a<1||a>499)throw Error(ERR.canals);const nou=!E.length;await mana(80,`${D}|${a}|12|${MODEL}|Descodificador`);
+ if(nou)for(let g=0;g<4;g++)await mana(81,`${D}|${g+1}|Tira ${g+1}|R:${g*3+1}|G:${g*3+2}|B:${g*3+3}`);
+ await llegeix();msg(nou?'L’EVO ja coneix el descodificador i els seus 4 elements.':'Adreça canviada. Posa la mateixa al descodificador.')});
+$('treu').onclick=prova(async()=>{if(!confirm('Treure el descodificador de l’EVO? Se n’esborraran els elements i els valors.'))return;await mana(80,D+'|0');await llegeix();msg('Tret.')});
+$('llegeix').onclick=prova(async()=>{await llegeix();msg('Llegit de l’EVO.')});
+// En arrossegar, un sol missatge a l'aire per element: quan torna, s'envia l'últim valor.
+async function mou(x){if(x.vol){x.mes=1;return}x.vol=1;try{do{x.mes=0;await mana(82,`${D}|${x.e}|1|`+x.a.map(a=>a.t+':'+a.v).join('|'))}while(x.mes);taula()}catch(e){msg(e.message,1)}finally{x.vol=0}}
+$('gr').oninput=ev=>{const t=ev.target,q=t.dataset;if(q.v){const[i,k]=q.v.split(',');E[i].a[k].v=+t.value;t.nextElementSibling.textContent=t.value;$('gr').querySelector(`[data-c="${i}"]`).value=hex(E[i]);mou(E[i])}
+ if(q.c){const x=E[q.c];x.a.forEach((a,k)=>{a.v=parseInt(t.value.slice(1+k*2,3+k*2),16);const r=$('gr').querySelector(`[data-v="${q.c},${k}"]`);r.value=a.v;r.nextElementSibling.textContent=a.v});mou(x)}};
+$('gr').onchange=ev=>{const q=ev.target.dataset;if(q.n===undefined)return;const x=E[q.n],nom=ev.target.value.replace(/[!$|]/g,'').trim()||'Tira '+x.e;prova(async()=>{const r=(await mana(81,`${D}|${x.e}|${nom}|`+x.a.map(a=>a.t+':'+a.c).join('|'))).split('|');x.nom=ev.target.value=r[2];taula();msg('Nom desat.')})()};
+</script></body></html>

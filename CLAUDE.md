@@ -8,7 +8,7 @@ Fes els passos en aquest ordre i, al final, digues a en Xavier què has fet i qu
 
 1. **Número de versió al codi** (`src/main.cpp`). Actualitza:
    - `FIRMWARE_VERSION_TEXT` — `"ARDMX EVO vX.Y"` (és el que l'app mostra a Crèdits, resposta a V62).
-   - El camp `"firmware"` de `buildIdentifyJson()` (V64) — `"X.Y.0"`. El número major ha de continuar sent 2: l'app distingeix v1 i v2 per aquest número.
+   - El camp `"firmware"` de `buildIdentifyJson()` (V64) — `"X.Y.0"`. El número major decideix les pantalles que obre l'app: 2 = les de sempre, 3 = les de la versió 3. A la branca `v3` és 3; la v2.2 es conserva a `main` i a l'etiqueta `ardmx-evo-v2.2`.
      Atenció: el 27/10/2026 `FIRMWARE_VERSION_TEXT` deia v2.1 però el V64 deia `"2.0.0"`. Si encara no coincideixen, pregunta a en Xavier abans de tocar-ho.
    - La línia «Versió actual» del `README.md`.
 2. **Compila**: `pio run`.
