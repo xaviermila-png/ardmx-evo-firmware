@@ -48,3 +48,10 @@ Fes els passos en aquest ordre i, al final, digues a en Xavier què has fet i qu
 - L'instal·lador (`install_ardmx_evo.bat`) **sempre** esborra tota la memòria de la placa i la deixa de fàbrica. No s'hi afegeix cap camí d'actualització que conservi la configuració.
 - Els instal·ladors són **només per a Windows**: les rutes del ZIP amb «\» i els salts de línia CRLF són intencionats.
 - Els textos per a l'usuari es refereixen al menú **Eines** de l'app per exportar/importar (Eines → Exportar), com al manual de l'APP ARDMX.
+
+## Branques v2 i v3
+
+- `main` és la v2 publicada: només s'hi corregeixen errors.
+- La v3 es fa només a la branca `v3`, a la carpeta `-v3`.
+- Un error de la v2 es corregeix a `main` i després es porta a `v3` amb un merge de `main` cap a `v3`.
+- Mai es fa merge de `v3` cap a `main` sense que en Xavier ho digui.
