@@ -62,6 +62,9 @@ class Evo:
     def val(self, a, b):
         return [int(x) for x in self.o(f'val {a} {b}').split(',')]
 
+    def dmx(self, a, b):
+        return [int(x) for x in self.o(f'dmx {a} {b}').split(',')]
+
     def fi(self, desa=True):
         if desa:
             self.run(4)
@@ -350,7 +353,7 @@ def prova_missatges(p):
     mal = {q: e.v(q) for q, m in casos.items() if e.v(q) != 'ERROR|' + m}
     p.igual(mal, {}, f'{len(casos)} missatges dolents: ERROR|motiu')
     p.igual(tot(), a, 'I cap no ha canviat res')
-    p.igual(e.v('64=?'), '{"tipus":"ARDMX_EVO","firmware":"3.0.0","num_canals_max":510,"pin":false,"escenes_max":8,"dispositius_max":32}', 'V64 amb escenes_max i dispositius_max')
+    p.igual(e.v('64=?'), '{"tipus":"ARDMX_EVO","firmware":"3.1.0","num_canals_max":510,"pin":false,"escenes_max":8,"dispositius_max":32}', 'V64 amb escenes_max i dispositius_max')
     p.ok(e.v('84=2|' + 'à' * 20 + '|5|5').split('|')[1] == 'à' * 12, 'Nom d\'escena: 24 bytes, sense partir accents')
     e.v('84=0|4'); e.v('84=8|x|41000|900'); p.igual([e.v('84=0|8'), e.v('84=?')], ['ERROR|cicle', '0|4|8'], 'Afegir escenes que farien passar de 70 minuts es refusa')
     e.mata()
@@ -441,6 +444,192 @@ def prova_auto(p):
     e.v('79=1|4|77|0|0'); e.run(0.004); y = e.val(1, 1)[0]; p.ok(abs(y - x) < 3, 'Editar una altra escena amb el cicle en marxa no es veu', (x, y))
     e.v('84=0|8'); e.run(1); p.igual([e.v('10=?'), e.val(1, 1)], ['1.00', [10]], 'Canviar el nombre d\'escenes en Automàtic: el cicle torna a començar')
     e.mata()
+
+
+def llegeix_tros(text, s, n, des):
+    """El que ha de fer l'app amb una trama V89: (segueix, elements), o None si no és bona."""
+    m = re.fullmatch(rf'!V89={s}\|{n}\|{des}\|(\d+)\|(\d+)\|([^!$]*)\$', text)
+    if not m or int(m[2]) != len(m[3]): return None
+    return int(m[1]), dict(x.split(':', 1) for x in m[3].split('|') if x)
+
+
+def escena_v89(e, s, n):
+    tot, des, trames = {}, 0, []
+    while True:
+        r = e.o(f'tx !V89={s}|{n}|{des}$'); trames.append((s, n, des, r))
+        t = llegeix_tros(r, s, n, des)
+        if t is None: return r, trames
+        tot.update(t[1]); des = t[0]
+        if not des: return tot, trames
+
+
+def escena_v82(e, s, n):
+    """La mateixa escena, llegida amb V81, V82 i V83."""
+    llista = e.v(f'81={n}').split('|')[1]
+    f = {}
+    for x in filter(None, llista.split(',')):
+        v = ','.join(a.split(':')[1] for a in e.v(f'82={n}|{x}|{s}').split('|')[3:])
+        f[x] = v + ':' + ','.join(e.v(f'83={n}|{x}|{s}').split('|')[3:])
+    return f
+
+
+def xarxa_atzar(e, r):
+    """Dispositius i elements a l'atzar, amb números desordenats, valors i transicions."""
+    e.v('11=7'); e.run()
+    lliure, disp = 1, []
+    for n in r.sample(range(1, 33), r.randint(1, 6)):
+        canals = r.choice([1, 4, 12, 40, 120])
+        if lliure + canals > 510: break
+        assert e.v(f'80={n}|{lliure}|{canals}|m|D{n}') == f'{n}|{lliure}|{canals}|m|D{n}'
+        lliure += canals; disp.append(n)
+        pos, nums = 1, r.sample(range(1, 256), canals)
+        while pos <= canals:
+            at = r.choice(['I', 'I', 'RGB', 'BGR', 'RGBW', 'IRGB', 'IRGBWEXX', 'X', 'IX' + 'X' * 10])[:canals - pos + 1]
+            x = nums.pop()
+            e.v(f"81={n}|{x}|E{x}|" + '|'.join(f'{a}:{pos + k}' for k, a in enumerate(at)))
+            pos += len(at) + r.choice([0, 0, 1])
+            for s in range(1, 9):
+                ats = [a for a in dict.fromkeys(at) if a != 'X'] + (['I'] if set('RGB') <= set(at) and 'I' not in at else [])
+                e.v(f'82={n}|{x}|{s}' + ''.join(f'|{a}:{r.choice([0, 255, r.randrange(256)])}' for a in ats))
+                c = r.randrange(4); a, b = sorted((r.randrange(101), r.randrange(101)))
+                e.v(f'83={n}|{x}|{s}|{c}|{a}|{a if c == 1 else b}')
+    return disp
+
+
+def prova_v89(p):
+    mal, elements, trossos, maxim, paquets, trames = [], 0, 0, 0, set(), []
+    for llavor in range(25):
+        e = Evo('nova', p.d / f'n{llavor}'); r = random.Random(llavor); disp = xarxa_atzar(e, r)
+        if llavor % 2: e.v('84=0|8'); e.v('50=1'); e.v('12=1'); e.run(7)  # i amb el cicle en marxa
+        for n in disp:
+            for s in range(1, 9):
+                a, t = escena_v89(e, s, n); b = escena_v82(e, s, n)
+                paquets.add(len(e.o('paquets').split()) if s == 1 else 1)
+                if a != b or list(a) != sorted(a, key=int): mal.append((llavor, n, s, a, b))
+                elements += len(b); trossos += len(t); maxim = max(maxim, *(len(x[3]) for x in t))
+                trames += r.sample(t, 1)
+        e.mata()
+    p.igual(mal[:1], [], f'V89 igual que V82 i V83: {elements} elements en 25 pessebres a l\'atzar, la meitat amb el cicle en marxa ({trossos} trossos)')
+    p.ok(maxim <= 240, f'El tros més llarg fa {maxim} bytes (màxim 240)', maxim)
+    # paquets de 20 bytes: treure'n qualsevol combinació mai dona una trama bona i equivocada
+    casos = enganys = 0
+    for s, n, des, t in trames[::7] + sorted(trames, key=lambda x: -len(x[3]))[:20]:
+        parts, bo = [t[i:i + 20] for i in range(0, len(t), 20)], llegeix_tros(t, s, n, des)
+        for m in range(2 ** len(parts) - 1):
+            x = llegeix_tros(''.join(q for k, q in enumerate(parts) if m >> k & 1), s, n, des)
+            casos += 1; enganys += x is not None and x != bo
+    p.ok(not enganys, f'Paquets de 20 bytes perduts: {casos} combinacions, l\'app sempre se n\'adona', enganys)
+    e = Evo('nova', p.d / 'mtu', MTU=23); disp = xarxa_atzar(e, random.Random(3))
+    p.ok(all(escena_v89(e, s, n)[0] == escena_v82(e, s, n) for n in disp for s in range(1, 9)), 'Amb paquets de 20 bytes i cap de perdut, també es llegeix igual')
+    e.mata()
+
+
+def prova_v89_desats(p):
+    e = amb_tira(p); e.v('81=1|2|Pobla|I:4'); e.run()
+    e.v('82=1|1|1|R:200|G:100|B:7|I:0'); e.v('85=1'); e.run()
+    p.igual([e.v('89=1|1|0'), e.dmx(1, 3)], ['1|1|0|0|33|1:200,100,7,0:0,0,100|2:0:0,0,100', [0, 0, 0]], 'Intensitat 0: el color desat es llegeix bé, i pel DMX surt 0')
+    e.v('82=1|1|1|I:51'); e.run()
+    p.igual([llegeix_tros(e.o('tx !V89=1|1|0$'), 1, 1, 0)[1]['1'], e.dmx(1, 3)], ['200,100,7,51:0,0,100', [40, 20, 1]], 'Intensitat 51: color 200,100,7 desat, i pel DMX surt 40,20,1')
+    e.v('87=1|1'); e.run()
+    p.igual([llegeix_tros(e.o('tx !V89=1|1|0$'), 1, 1, 0)[1]['1'], e.dmx(1, 3)], ['200,100,7,51:0,0,100', [255] * 3], 'Durant una «Prova», V89 també dona el que hi ha desat')
+    mal = {q: e.v(q) for q, m in {'89=0|1|0': 'escena', '89=9|1|0': 'escena', '89=1|2|0': 'dispositiu', '89=1|33|0': 'dispositiu', '89=1|1': 'camps', '89=1|1|0|0': 'camps',
+           '89=1|1|256': 'camps', '89=1|1|x': 'camps', '89=x|1|0': 'escena', '87=1': 'camps', '87=1|1|1': 'camps', '87=2|1': 'dispositiu', '87=1|9': 'element', '87=x|1': 'dispositiu'}.items() if e.v(q) != 'ERROR|' + m}
+    p.igual(mal, {}, '14 missatges V87 i V89 dolents: ERROR|motiu')
+    p.igual([e.v('89=1|1|2'), e.v('89=1|1|1')], ['1|1|2|0|0|', '1|1|1|0|11|2:0:0,0,100'], 'Continuar des d\'un element, o després de l\'últim')
+    e.v('81=1|1|'); p.igual(e.v('89=1|1|1'), '1|1|1|0|11|2:0:0,0,100', 'Si l\'element d\'on es continua ja no hi és, segueix bé')
+    e.mata()
+
+
+def parella(p, nom, prepara):
+    """Dos EVO iguals: a l'un s'hi faran proves (V87) i a l'altre no."""
+    evos = [Evo('nova', p.d / f'{nom}{k}') for k in 'ab']
+    for e in evos:
+        e.v('11=7'); e.v('80=1|1|12|m|Un'); e.v('80=2|13|12|m|Dos')
+        e.v('81=1|1|Tira|R:1|G:2|B:3'); e.v('81=1|2|Pobla|I:4'); e.v('81=1|3|Focus|I:5|R:6|G:7|B:8|W:9|E:10|X:11|X:12'); e.v('81=2|1|Altra|R:1|G:2|B:3')
+        for s, v in ((1, '10|20|30|40|50|60|70|80|90|100|110|120|5|6|7'), (2, '200|0|90|140|250|0|70|180|0|10|210|20|250|60|70')): e.v(f'79=1|{s}|{v}')
+        e.v('84=0|2'); e.v('84=1||30|60'); e.v('84=2||30|60'); e.v('50=1'); prepara(e); e.run(.1, 1000, 1000)
+    return evos
+
+
+ESPERAT = {(1, 1): {1: 255, 2: 255, 3: 255}, (1, 2): {4: 255}, (1, 3): {5: 255, 6: 255, 7: 255, 8: 255, 9: 255, 10: 0}, (2, 1): {13: 255, 14: 255, 15: 255}}
+
+
+def compara(a, b, segons, esperat):
+    """Avança tots dos EVO i torna quantes mostres no quadren: igual que l'altre, tret dels canals provats."""
+    mal = 0
+    for _ in range(round(segons / .025)):
+        for e in (a, b): e.run(.025, 1000, 1000)
+        x, y = a.dmx(1, 24), b.dmx(1, 24)
+        for c, v in esperat.items(): y[c - 1] = v
+        mal += x != y
+    return mal
+
+
+def prova_v87(p):
+    casos = {
+        'cicle engegat': (lambda e: (e.v('12=1'), e.run(4)), None),
+        'cicle en pausa': (lambda e: (e.v('12=1'), e.run(5), e.v('13=1')), None),
+        'en pausa, i es reprèn durant la prova': (lambda e: (e.v('12=1'), e.run(5), e.v('13=1')), lambda e: e.v('13=0')),
+        'cicle engegat, i s\'atura durant la prova': (lambda e: (e.v('12=1'), e.run(4)), lambda e: e.v('12=0')),
+        'escena fixa': (lambda e: e.v('85=1'), None),
+        'escena fixa, i es canvia d\'escena': (lambda e: e.v('85=1'), lambda e: e.v('85=2')),
+        'color fix canviat amb V82 durant la prova': (lambda e: e.v('85=1'), lambda e: (e.v('82=1|1|1|R:1|G:222|B:33|I:200'), e.v('82=1|2|1|I:99'), e.v('82=1|3|1|I:7|G:8|E:9|X:3'))),
+        'intensitat posada a 0 durant la prova': (lambda e: e.v('85=1'), lambda e: (e.v('82=1|1|1|I:0'), e.v('82=1|2|1|I:0'), e.v('82=1|3|1|I:0'))),
+        'color fix canviat amb V79 (valors finals)': (lambda e: e.v('85=1'), lambda e: e.v('79=1|1|9|8|7|6|5|4|3|2|1|0|11|12')),
+        'color fix canviat amb els controls de l\'app v2': (lambda e: (e.v('85=1'), e.v('50=5'), e.run(.1), e.v('04=1'), e.run(.1)), lambda e: (e.v('01=77'), e.run(.002, 1000, 1000), e.v('02=88'))),
+        'un event força un canal durant la prova': (lambda e: (e.v('77=0|0|1|0|1|33'), e.v('77=1|0|1|0|4|44'), e.v('85=1')), lambda e: (e.v('78=0'), e.v('78=1'))),
+        'color canviat amb el cicle engegat': (lambda e: (e.v('12=1'), e.run(1)), lambda e: (e.v('82=1|1|1|R:1|G:222|B:33|I:200'), e.v('82=1|1|2|G:3'))),
+    }
+    for nom, (prepara, durant) in casos.items():
+        mal, dif = {}, 0
+        for (n, x), esp in list(ESPERAT.items())[:3]:
+            a, b = parella(p, f'{abs(hash(nom))}{x}', prepara)
+            r = a.v(f'87={n}|{x}')
+            m = [r.rsplit('|', 1)[0] != f'{n}|{x}|30', compara(a, b, 1, esp)]
+            if durant:
+                antiga = b.dmx(1, 24)
+                for e in (a, b): durant(e)
+            m += [compara(a, b, 1.95, esp)]
+            for e in (a, b): e.run(.05, 1000, 1000)  # el final, amb un marge de dos enviaments
+            m += [compara(a, b, 4, {}), a.dmx(1, 24) != b.dmx(1, 24)]
+            if durant and compara(a, b, .025, {}) == 0: dif += b.dmx(1, 24) != antiga
+            if any(m): mal[x] = m
+            a.mata(); b.mata()
+        p.igual(mal, {}, f'Prova amb {nom}: 3 s encès i, en acabar, el valor d\'aquell moment (tira, llum i focus)')
+        if durant and 'canviat' in nom and 'cicle' not in nom: p.ok(dif > 0, '    i el valor nou és diferent del d\'abans, no és un cas buit', dif)
+
+
+def prova_v87_dues(p):
+    a, b = parella(p, 'd', lambda e: (e.v('12=1'), e.run(4)))
+    a.v('87=1|1'); m = [compara(a, b, 1, ESPERAT[1, 1])]; a.v('87=1|2'); m += [compara(a, b, 2.95, ESPERAT[1, 2])]
+    for e in (a, b): e.run(.05, 1000, 1000)
+    p.igual(m + [compara(a, b, 1, {})], [0, 0, 0], 'Una segona prova apaga la primera a l\'instant i dura 3 s sencers')
+    a.v('87=2|1'); m = [compara(a, b, 2, ESPERAT[2, 1])]; a.v('87=2|1'); m += [compara(a, b, 2.95, ESPERAT[2, 1])]
+    for e in (a, b): e.run(.05, 1000, 1000)
+    p.igual(m + [compara(a, b, 1, {})], [0, 0, 0], 'Repetir la mateixa torna a comptar 3 s')
+    a.v('87=1|1'); m = [compara(a, b, 1, ESPERAT[1, 1]), a.v('87=9|9'), compara(a, b, 1, ESPERAT[1, 1])]
+    p.igual(m, [0, 'ERROR|dispositiu', 0], 'Un V87 dolent no toca la prova en marxa')
+    p.igual([a.v('87=0'), compara(a, b, 1, {}), a.v('87=0')], ['0', 0, '0'], 'V87=0 l\'apaga abans d\'hora')
+    a.v('87=1|1'); a.o('ble 0'); m = compara(a, b, 2.95, ESPERAT[1, 1])
+    for e in (a, b): e.run(.05, 1000, 1000)
+    p.igual([m, compara(a, b, 1, {})], [0, 0], 'Si es talla el Bluetooth, s\'apaga sola als 3 s'); a.o('ble 1')
+    mal = []
+    for canvi in ('81=1|1|Tira|R:1|G:2', '81=1|1|', '80=1|0', '80=1|30|12|m|Un', '80=1|1|2|m|Un'):
+        a.mata(); b.mata(); a, b = parella(p, 'c' + re.sub(r'\W', '', canvi), lambda e: e.v('85=1'))
+        a.v('87=1|1'); compara(a, b, .5, ESPERAT[1, 1])
+        for e in (a, b): e.v(canvi); e.run(.05, 1000, 1000)
+        x = [e.o('dmx 1 45') for e in (a, b)]
+        if x[0] != x[1]: mal.append((canvi, x))
+    p.igual(mal, [], 'Canviar o treure l\'element, o treure, moure o escurçar el dispositiu, acaba la prova')
+    a.mata(); b.mata()
+    e = amb_tira(p, 'x'); e.v('81=1|2|Motor|E:4|X:5'); e.v('81=1|3|Llum|I:6'); e.v('85=1')
+    p.igual([e.v('87=1|2'), e.v('87=1|1'), e.v('87=1|3')], ['ERROR|atribut', '1|1|30|0', '1|3|30|0'], 'Un element només amb E o X no es pot provar')
+    r = []
+    for t in ('R:255|G:255|B:255|I:255', 'R:255|G:0|B:0|I:255', 'R:255|G:255|B:255|I:200', 'R:255|G:255|B:255|I:199'): e.v('82=1|1|1|' + t); r.append(e.v('87=1|1')[-1])
+    p.igual(r, ['1', '0', '1', '0'], 'Avisa que gairebé no es notarà: blanc ple sí, vermell ple no, blanc a 200 sí, a 199 no')
+    e.v('87=0'); e.run(4); z = e.o('zona nvs3'); e.v('87=1|1'); e.v('89=1|1|0'); e.run(6); p.igual(e.o('zona nvs3'), z, 'Provar i llegir no desa res'); e.mata()
+    e = Evo('nova', p.d / 'volta', RELLOTGE=(2**32 - 1500) * 1000 - 100_000); e.v('11=7'); e.v('80=1|1|12|m|C'); e.v('81=1|1|L|I:1'); e.run(.1)
+    e.v('87=1|1'); e.run(2.9); m = e.dmx(1, 1); e.run(.15); p.igual([m, e.dmx(1, 1)], [[255], [0]], 'La prova dura 3 s també quan millis() fa la volta (cada 49 dies)'); e.mata()
 
 
 if __name__ == '__main__':

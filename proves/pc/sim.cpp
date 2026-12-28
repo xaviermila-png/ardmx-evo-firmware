@@ -3,13 +3,16 @@
 //     tx <trama>            envia !Vxx=...$ i n'escriu la resposta
 //     run <us> <min> <max>  loop() durant <us>, amb voltes de min a max us
 //     val <a> <b>           valors DMX dels canals a..b
+//     dmx <a> <b>           el que surt pel DMX als canals a..b
+//     ble <0|1>             talla o torna la connexió
+//     paquets               mida de cada paquet de l'última resposta
 //     traca <canal> <us> <min> <max>   "t:valor" cada cop que canvia el canal
 //     corbes                empremta de interpolar() per a cada percentatge
 //     separa                comprova separar color i intensitat (totes les combinacions)
 //     zona <nom>            empremta d'una zona NVS
 //     fi                    desa la NVS i surt
 // Variables: TALL=n (talla el corrent a la n-èsima escriptura a nvs3),
-// NVS3=corrupta|morta, RELLOTGE=us inicials, LLAVOR=n.
+// MTU=n, NVS3=corrupta|morta, RELLOTGE=us inicials, LLAVOR=n.
 #include FIRMWARE
 #include <iostream>
 #include <map>
@@ -18,6 +21,8 @@
 
 uint64_t rellotgeUs = 0;
 std::string rebut;
+std::vector<int> paquets;
+unsigned char dmxSortit[513];
 SerieSimulada Serial;
 EspSimulat ESP;
 std::map<std::string, Zona> nvs;
@@ -85,6 +90,7 @@ int main(int argc, char **argv) {
     e >> o;
     if (o == "tx") {
       rebut.clear();
+      paquets.clear();
       for (char c : linia.substr(3)) feedByte(c);
       std::cout << rebut;
     } else if (o == "run") {
@@ -95,6 +101,16 @@ int main(int argc, char **argv) {
       int a, b;
       e >> a >> b;
       for (int i = a; i <= b; i++) std::cout << (int)valorActual[i - 1] << (i < b ? "," : "");
+    } else if (o == "dmx") {
+      int a, b;
+      e >> a >> b;
+      for (int i = a; i <= b; i++) std::cout << (int)dmxSortit[i] << (i < b ? "," : "");
+    } else if (o == "ble") {
+      int si;
+      e >> si;
+      bleClientConnected = si;
+    } else if (o == "paquets") {
+      for (int n : paquets) std::cout << n << " ";
     } else if (o == "traca") {
       int c, a, b; uint64_t us;
       e >> c >> us >> a >> b;

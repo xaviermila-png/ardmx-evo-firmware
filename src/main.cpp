@@ -184,7 +184,7 @@ constexpr int MAX_NOM_ESCENA = 24;
 constexpr uint16_t DURADA_DEFECTE_DS = 50;      // dècimes de segon
 constexpr uint32_t MAX_CICLE_DS = 70UL * 600;   // 70 minuts
 
-const char *FIRMWARE_VERSION_TEXT = "ARDMX EVO v3.0";
+const char *FIRMWARE_VERSION_TEXT = "ARDMX EVO v3.1";
 
 // PIN de connexió — opcional (String buida = desactivat, comportament de
 // sempre). Quan n'hi ha un, cap V/T es contesta ni s'aplica (V64, V73, V75
@@ -202,7 +202,7 @@ String buildIdentifyJson() {
   // El número major decideix quines pantalles obre l'app: 2 = les de sempre,
   // 3 = les de la versió 3. Les apps fins a la 2.4.0 no miren aquest camp per
   // l'EVO i obren les de sempre, que amb aquest firmware continuen anant bé.
-  String json = "{\"tipus\":\"ARDMX_EVO\",\"firmware\":\"3.0.0\",";
+  String json = "{\"tipus\":\"ARDMX_EVO\",\"firmware\":\"3.1.0\",";
   json += "\"num_canals_max\":510,\"pin\":";
   json += (storedPin.length() > 0) ? "true" : "false";
   json += ",\"escenes_max\":" + String(MAX_ESCENES);
@@ -811,6 +811,42 @@ void guardarEnviarValor(int i, int escenaIndex, int nuevoValor) {
 
 uint8_t dmxData[DMX_PACKET_SIZE];  // índex 0 = start code (sempre 0), 1..N = canals
 
+// ---- Prova d'un element (V87) ----
+// Encén l'element 3 s perquè es pugui reconèixer. Només tapa el que surt pel
+// DMX: valorActual[] es continua calculant a sota, i en acabar surt el que
+// toqui en aquell moment, estigui el cicle com estigui.
+constexpr uint32_t DURADA_PROVA_MS = 3000;
+constexpr uint8_t PROVA_POC_VISIBLE = 200;
+CanalsElement provaCanals;
+int provaDispositiu = 0;  // 0 = cap prova en marxa
+int provaElement = 0;
+uint32_t provaInici = 0;
+
+// L'estroboscopi queda a 0 perquè no faci pampallugues. Els X no es toquen: no
+// se sap què fan.
+bool valorDeProva(char atribut, uint8_t &valor) {
+  if (atribut == 'X') return false;
+  valor = atribut == 'E' ? 0 : 255;
+  return true;
+}
+
+// S'ha de cridar abans de canviar els canals d'un dispositiu (element = 0) o
+// d'un element: la prova en guarda els canals.
+void acabaProva(int dispositiu, int element = 0) {
+  if (provaDispositiu == dispositiu && (element == 0 || provaElement == element)) provaDispositiu = 0;
+}
+
+void tapaAmbProva() {
+  if (provaDispositiu == 0) return;
+  if (millis() - provaInici >= DURADA_PROVA_MS) {
+    provaDispositiu = 0;
+    return;
+  }
+  for (int k = 0; k < provaCanals.quants; k++) {
+    valorDeProva(provaCanals.atributs[k], dmxData[provaCanals.canals[k] + 1]);
+  }
+}
+
 void dmxInit() {
   dmx_config_t config = DMX_CONFIG_DEFAULT;
   dmx_personality_t personalities[] = {};
@@ -824,6 +860,7 @@ void dmxSendFrame() {
   for (int i = 0; i < numeroCanals; i++) {
     dmxData[i + 1] = valorActual[i];
   }
+  tapaAmbProva();
   const int packetSize = numeroCanals + 1;
   dmx_write(DMX_PORT, dmxData, packetSize);
   // No dmx_wait_sent() here on purpose: dmx_send_num() already waits
@@ -1904,6 +1941,7 @@ void performFactoryReset() {
   memset(events, 0, sizeof(events));
   memset(dispositius, 0, sizeof(dispositius));
   memset(govern, 0, sizeof(govern));
+  provaDispositiu = 0;
 
   saveTot();
 
@@ -2289,6 +2327,7 @@ void buidaCanals(int primer0, int quants) {
 //   - Si passa a tenir intensitat virtual, els valors se separen en color i
 //     intensitat. Si ja en tenia i els valors no canvien, es conserven els dos.
 void defineixElement(int n, int e, const int *canals, const char *atributs, int quants, const String &nom) {
+  acabaProva(n, e);
   CanalsElement vell;
   llegeixElement(n, e, vell);
 
@@ -2432,6 +2471,7 @@ void handleDispositiu(const String &rawInput) {
 
   if (quants == 2 && adreca == 0) {
     if (d.adreca > 0) {
+      acabaProva(n);
       const int primer0 = d.adreca - 1;
       const int canals = d.canals;
       buidaCanals(primer0, canals);
@@ -2458,6 +2498,7 @@ void handleDispositiu(const String &rawInput) {
     }
   }
 
+  acabaProva(n);
   if (d.adreca > 0) {
     const int vell0 = d.adreca - 1;
     const int nou0 = adreca - 1;
@@ -2838,6 +2879,126 @@ void handleMostraEscena(const String &rawInput) {
   replyText(85, String(escena).c_str());
 }
 
+// ---------------------------------------------------------------------------
+// Prova d'un element i lectura d'una escena (v3.1): protocol
+//
+//   V87=n|e      -> "n|e|30|p": encén l'element 30 dècimes de segon. p = 1 si ja
+//                   feia tanta llum que gairebé no es notarà. Una prova nova
+//                   acaba la que hi hagués.
+//   V87=0        -> "0": acaba la prova
+//   V89=s|n|des  -> "s|n|des|segueix|llargada|element|element...": l'escena s
+//                   dels elements del dispositiu n que van després del número
+//                   des (0 = des del primer).
+//                   segueix  = l'últim element del tros si en falten, o 0
+//                   llargada = bytes de la part dels elements: si es perd un
+//                              paquet pel camí, no quadra
+//                   element  = "e:valors:corba,inici,final", amb els valors
+//                              desats (no els que surten pel DMX) en l'ordre de
+//                              V81 i la intensitat virtual al final
+//
+// Cada tros cap en un paquet BLE, i l'app els demana d'un en un: sendFrame() no
+// s'assabenta dels paquets que es perden si se n'envien molts de seguits.
+// ---------------------------------------------------------------------------
+void handleProva(const String &rawInput) {
+  if (rawInput == "0") {
+    provaDispositiu = 0;
+    replyText(87, "0");
+    return;
+  }
+  String camps[MAX_CAMPS_XARXA];
+  if (separaCamps(rawInput, camps, MAX_CAMPS_XARXA) != 2) {
+    replyError(87, "camps");
+    return;
+  }
+  const int n = llegirEnter(camps[0]);
+  const int e = llegirEnter(camps[1]);
+  CanalsElement el;
+  if (!comprovaElement(87, n, e, el)) return;
+
+  bool res = true, pocVisible = true;
+  for (int k = 0; k < el.quants; k++) {
+    if (el.atributs[k] == 'E' || el.atributs[k] == 'X') continue;
+    res = false;
+    if (valorActual[el.canals[k]] < PROVA_POC_VISIBLE) pocVisible = false;
+  }
+  if (res) {
+    replyError(87, "atribut");
+    return;
+  }
+  provaCanals = el;
+  provaDispositiu = n;
+  provaElement = e;
+  provaInici = millis();
+  const String reply = String(n) + "|" + String(e) + "|" + String((int)(DURADA_PROVA_MS / 100)) +
+                       (pocVisible ? "|1" : "|0");
+  replyText(87, reply.c_str());
+}
+
+// El número d'element més petit del dispositiu n que passa de des, o 0.
+int seguentElement(int n, int des) {
+  const Dispositiu &d = dispositius[n - 1];
+  int trobat = 0;
+  for (int i = d.adreca - 1; i < d.adreca - 1 + d.canals; i++) {
+    const int e = govern[i].element;
+    if (govern[i].dispositiu == n && e > des && (trobat == 0 || e < trobat)) trobat = e;
+  }
+  return trobat;
+}
+
+void handleTrosEscena(const String &rawInput) {
+  constexpr int MAX_TROS = 240;     // trama sencera; amb MTU 247 hi caben 244
+  constexpr int MAX_CAPCALERA = 23;  // "!V89=8|32|255|255|217|" i "$"
+  String camps[MAX_CAMPS_XARXA];
+  const int quants = separaCamps(rawInput, camps, MAX_CAMPS_XARXA);
+  const int escena = quants == 3 ? llegirEnter(camps[0]) : -1;
+  const int n = quants == 3 ? llegirEnter(camps[1]) : -1;
+  const int des = quants == 3 ? llegirEnter(camps[2]) : -1;
+  if (quants != 3 || des < 0 || des > 255) {
+    replyError(89, "camps");
+    return;
+  }
+  if (escena < 1 || escena > MAX_ESCENES) {
+    replyError(89, "escena");
+    return;
+  }
+  if (n < 1 || n > MAX_DISPOSITIUS || dispositius[n - 1].adreca == 0) {
+    replyError(89, "dispositiu");
+    return;
+  }
+  const int s = escena - 1;
+
+  String elements = "";
+  int ultim = des, segueix = 0;
+  for (int e = seguentElement(n, des); e > 0; e = seguentElement(n, e)) {
+    CanalsElement el;
+    llegeixElement(n, e, el);
+    String text = String(e) + ":";
+    int intensitat = 0;
+    for (int j = 0; j < el.quants; j++) {
+      const ValorsCanal &c = valorsCanal[el.canals[j]];
+      if (j > 0) text += ",";
+      text += String((int)c.color[s]);
+      if (esDeColor(el.atributs[j])) intensitat = c.intensitat[s];
+    }
+    if (el.virt) text += "," + String(intensitat);
+    const Transicio &tr = transicions[el.canals[0]][s];
+    text += ":" + String((int)tr.tipus) + "," + String((int)tr.inici) + "," + String((int)tr.fi);
+
+    const int separador = elements.length() > 0 ? 1 : 0;
+    if ((int)(elements.length() + separador + text.length()) > MAX_TROS - MAX_CAPCALERA) {
+      segueix = ultim;
+      break;
+    }
+    if (separador) elements += "|";
+    elements += text;
+    ultim = e;
+  }
+
+  const String reply = String(escena) + "|" + String(n) + "|" + String(des) + "|" + String(segueix) +
+                       "|" + String((int)elements.length()) + "|" + elements;
+  replyText(89, reply.c_str());
+}
+
 // V77: consulta o assignació massiva d'UN event explícit (0-9), mateix
 // patró que V71.
 //   V77=N                                  -> consulta
@@ -2993,6 +3154,10 @@ void processFrame(const String &body) {
     handleEscena(rhs);
   } else if (index == 85) {
     handleMostraEscena(rhs);
+  } else if (index == 87) {
+    handleProva(rhs);
+  } else if (index == 89) {
+    handleTrosEscena(rhs);
   } else if (index == 77) {
     handleEventBulk(rhs);
   } else if (index == 78) {
