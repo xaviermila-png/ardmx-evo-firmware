@@ -40,6 +40,13 @@ mitjançant el protocol `!Vxx=val$` (framework Virtuino).
   placa de fàbrica també haurà d'esborrar `nvs3` (`erase_region 0x320000 0x20000`).
 - Proves sense placa: `python proves/pc/prova.py` (Windows amb Visual Studio Build Tools).
 
+## «Prova» d'un element (V87)
+
+- `V87=n|e` fa tres pampallugues (mig segon i mig segon) i no desa res. Comença encès si el llum
+  és fosc i apagat si ja fa la meitat de llum o més.
+- **No s'ha de fer servir en relés, motors ni màquines de fum.** El firmware no sap què hi ha
+  connectat: és l'app qui no hi ha d'ensenyar el botó. Quan s'hi afegeixin, caldrà una altra prova.
+
 ## Instal·lar el firmware sense compilar
 
 Dues carpetes llestes per flashejar un ESP32 amb el firmware ja compilat, sense

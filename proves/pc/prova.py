@@ -551,17 +551,33 @@ def parella(p, nom, prepara):
     return evos
 
 
-ESPERAT = {(1, 1): {1: 255, 2: 255, 3: 255}, (1, 2): {4: 255}, (1, 3): {5: 255, 6: 255, 7: 255, 8: 255, 9: 255, 10: 0}, (2, 1): {13: 255, 14: 255, 15: 255}}
+PROVATS = {(1, 1): '1R 2G 3B', (1, 2): '4I', (1, 3): '5I 6R 7G 8B 9W 10E', (2, 1): '13R 14G 15B'}
 
 
-def compara(a, b, segons, esperat):
-    """Avança tots dos EVO i torna quantes mostres no quadren: igual que l'altre, tret dels canals provats."""
+def engega(a, n, x):
+    """V87 a l'EVO a. Torna la prova que s'ha de veure: (canals, si comença encès)."""
+    c = {int(k[:-1]): k[-1] for k in PROVATS[n, x].split()}; d = a.dmx(1, 24)
+    color = [d[k - 1] for k in c if c[k] in 'RGBW']; i = [d[k - 1] for k in c if c[k] == 'I']
+    llum = max(color) * (i[0] if i else 255) / 255 if color else i[0]
+    r = a.v(f'87={n}|{x}')
+    assert r == f'{n}|{x}|30', r
+    return c, llum < 128
+
+
+def compara(a, b, segons, prova=None, t=0):
+    """Avança tots dos EVO i torna quantes mostres no quadren: igual que l'altre, tret de l'element
+    que fa pampallugues des de fa t segons. Als canvis hi ha un marge de dos enviaments (50 ms)."""
     mal = 0
-    for _ in range(round(segons / .025)):
+    for k in range(1, round(segons / .025) + 1):
         for e in (a, b): e.run(.025, 1000, 1000)
-        x, y = a.dmx(1, 24), b.dmx(1, 24)
-        for c, v in esperat.items(): y[c - 1] = v
-        mal += x != y
+        x, y, bons = a.dmx(1, 24), b.dmx(1, 24), []
+        for marge in (0, .025, .05):
+            z = list(y)
+            if prova:
+                canals, primer = prova; ences = (int(max(0, t + k * .025 - marge + 1e-6) / .5) % 2 == 0) == primer
+                for c, at in canals.items(): z[c - 1] = 255 if ences and at != 'E' else 0
+            bons.append(z)
+        mal += x not in bons
     return mal
 
 
@@ -572,6 +588,7 @@ def prova_v87(p):
         'en pausa, i es reprèn durant la prova': (lambda e: (e.v('12=1'), e.run(5), e.v('13=1')), lambda e: e.v('13=0')),
         'cicle engegat, i s\'atura durant la prova': (lambda e: (e.v('12=1'), e.run(4)), lambda e: e.v('12=0')),
         'escena fixa': (lambda e: e.v('85=1'), None),
+        'escena fixa amb molta llum': (lambda e: e.v('85=2'), None),
         'escena fixa, i es canvia d\'escena': (lambda e: e.v('85=1'), lambda e: e.v('85=2')),
         'color fix canviat amb V82 durant la prova': (lambda e: e.v('85=1'), lambda e: (e.v('82=1|1|1|R:1|G:222|B:33|I:200'), e.v('82=1|2|1|I:99'), e.v('82=1|3|1|I:7|G:8|E:9|X:3'))),
         'intensitat posada a 0 durant la prova': (lambda e: e.v('85=1'), lambda e: (e.v('82=1|1|1|I:0'), e.v('82=1|2|1|I:0'), e.v('82=1|3|1|I:0'))),
@@ -580,56 +597,76 @@ def prova_v87(p):
         'un event força un canal durant la prova': (lambda e: (e.v('77=0|0|1|0|1|33'), e.v('77=1|0|1|0|4|44'), e.v('85=1')), lambda e: (e.v('78=0'), e.v('78=1'))),
         'color canviat amb el cicle engegat': (lambda e: (e.v('12=1'), e.run(1)), lambda e: (e.v('82=1|1|1|R:1|G:222|B:33|I:200'), e.v('82=1|1|2|G:3'))),
     }
-    for nom, (prepara, durant) in casos.items():
+    inicis = set()
+    for j, (nom, (prepara, durant)) in enumerate(casos.items()):
         mal, dif = {}, 0
-        for (n, x), esp in list(ESPERAT.items())[:3]:
-            a, b = parella(p, f'{abs(hash(nom))}{x}', prepara)
-            r = a.v(f'87={n}|{x}')
-            m = [r.rsplit('|', 1)[0] != f'{n}|{x}|30', compara(a, b, 1, esp)]
+        for x in (1, 2, 3):
+            a, b = parella(p, f'v{j}_{x}', prepara)
+            f = engega(a, 1, x); inicis.add(f[1])
+            m = [compara(a, b, 1.2, f)]
             if durant:
                 antiga = b.dmx(1, 24)
                 for e in (a, b): durant(e)
-            m += [compara(a, b, 1.95, esp)]
-            for e in (a, b): e.run(.05, 1000, 1000)  # el final, amb un marge de dos enviaments
-            m += [compara(a, b, 4, {}), a.dmx(1, 24) != b.dmx(1, 24)]
-            if durant and compara(a, b, .025, {}) == 0: dif += b.dmx(1, 24) != antiga
+            m += [compara(a, b, 1.75, f, 1.2)]
+            for e in (a, b): e.run(.1, 1000, 1000)  # el final, amb un marge de dos enviaments
+            m += [compara(a, b, 4), a.dmx(1, 24) != b.dmx(1, 24)]
+            if durant: dif += b.dmx(1, 24) != antiga
             if any(m): mal[x] = m
             a.mata(); b.mata()
-        p.igual(mal, {}, f'Prova amb {nom}: 3 s encès i, en acabar, el valor d\'aquell moment (tira, llum i focus)')
+        p.igual(mal, {}, f'Prova amb {nom}: tres pampallugues i, en acabar, el valor d\'aquell moment (tira, llum i focus)')
         if durant and 'canviat' in nom and 'cicle' not in nom: p.ok(dif > 0, '    i el valor nou és diferent del d\'abans, no és un cas buit', dif)
+    p.igual(inicis, {True, False}, 'Entre aquests casos n\'hi ha que comencen encesos i que comencen apagats')
+
+
+def prova_v87_inici(p):
+    e = amb_tira(p, 'x'); e.v('81=1|2|Motor|E:4|X:5'); e.v('81=1|3|Llum|I:6'); e.v('81=1|4|Focus|I:7|R:8|G:9|B:10'); e.v('85=1')
+    p.igual([e.v('87=1|2'), e.v('87=1|1'), e.v('87=1|3')], ['ERROR|atribut', '1|1|30', '1|3|30'], 'Un element només amb E o X no es pot provar'); e.v('87=0')
+
+    def seq(x, canal, posa):
+        """El que fa un canal al mig de cada mig segon, i un cop acabada la prova."""
+        e.v(posa); e.run(.1); e.v(f'87=1|{x}'); r = []; e.run(.25)
+        for _ in range(7): r += e.dmx(canal, canal); e.run(.5)
+        return r
+    enc, apa = [255, 0] * 3, [0, 255] * 3
+    p.igual([seq(3, 6, f'82=1|3|1|I:{v}') for v in (0, 40, 127, 128, 200, 255)], [enc + [0], enc + [40], enc + [127], apa + [128], apa + [200], apa + [255]],
+            'Llum: per sota de la meitat primer s\'encén; a partir de 128 primer s\'apaga; després torna al seu valor')
+    p.igual([seq(1, 2, '82=1|1|1|' + t) for t in ('R:255|G:255|B:255|I:255', 'R:255|G:0|B:0|I:255', 'R:255|G:0|B:0|I:0', 'R:255|G:0|B:0|I:60')],
+            [apa + [255], apa + [0], enc + [0], enc + [0]], 'Tira: blanc ple i vermell ple comencen apagats; intensitat a 0 o fluixa, encesos')
+    p.igual([seq(4, 8, '82=1|4|1|' + t) for t in ('I:0|R:255|G:255|B:255', 'I:255|R:0|G:0|B:0', 'I:255|R:200|G:0|B:0', 'I:100|R:255|G:0|B:0')],
+            [enc + [255], enc + [0], apa + [200], enc + [255]], 'Focus amb canal d\'intensitat: mira la llum que fa de debò (color per intensitat)')
+    e.v('82=1|3|1|I:0'); e.run(.1); r = []
+    for espera in (.25, .25, .25): e.v('87=1|3'); e.run(espera); r += e.dmx(6, 6)
+    p.igual(r, [255, 0, 255], 'Si es repeteix a mitja prova, comença pel contrari del que es veu en aquell instant')
+    e.v('87=0'); e.run(4); z = e.o('zona nvs3'); e.v('87=1|1'); e.v('89=1|1|0'); e.run(6); p.igual(e.o('zona nvs3'), z, 'Provar i llegir no desa res'); e.mata()
+    e = Evo('nova', p.d / 'volta', RELLOTGE=(2**32 - 1500) * 1000 - 100_000); e.v('11=7'); e.v('80=1|1|12|m|C'); e.v('81=1|1|L|I:1'); e.run(.1)
+    p.igual(seq(1, 1, '82=1|1|1|I:0'), enc + [0], 'Les pampallugues van bé també quan millis() fa la volta (cada 49 dies)'); e.mata()
 
 
 def prova_v87_dues(p):
+    def cua(a, b):
+        for e in (a, b): e.run(.1, 1000, 1000)
+        return compara(a, b, 1)
     a, b = parella(p, 'd', lambda e: (e.v('12=1'), e.run(4)))
-    a.v('87=1|1'); m = [compara(a, b, 1, ESPERAT[1, 1])]; a.v('87=1|2'); m += [compara(a, b, 2.95, ESPERAT[1, 2])]
-    for e in (a, b): e.run(.05, 1000, 1000)
-    p.igual(m + [compara(a, b, 1, {})], [0, 0, 0], 'Una segona prova apaga la primera a l\'instant i dura 3 s sencers')
-    a.v('87=2|1'); m = [compara(a, b, 2, ESPERAT[2, 1])]; a.v('87=2|1'); m += [compara(a, b, 2.95, ESPERAT[2, 1])]
-    for e in (a, b): e.run(.05, 1000, 1000)
-    p.igual(m + [compara(a, b, 1, {})], [0, 0, 0], 'Repetir la mateixa torna a comptar 3 s')
-    a.v('87=1|1'); m = [compara(a, b, 1, ESPERAT[1, 1]), a.v('87=9|9'), compara(a, b, 1, ESPERAT[1, 1])]
+    m = [compara(a, b, 1, engega(a, 1, 1)), compara(a, b, 2.95, engega(a, 1, 2)), cua(a, b)]
+    p.igual(m, [0, 0, 0], 'Una segona prova acaba la primera a l\'instant i dura 3 s sencers')
+    m = [compara(a, b, 1.8, engega(a, 2, 1)), compara(a, b, 2.95, engega(a, 2, 1)), cua(a, b)]
+    p.igual(m, [0, 0, 0], 'Repetir la mateixa torna a comptar 3 s')
+    f = engega(a, 1, 1); m = [compara(a, b, 1, f), a.v('87=9|9'), compara(a, b, 1, f, 1)]
     p.igual(m, [0, 'ERROR|dispositiu', 0], 'Un V87 dolent no toca la prova en marxa')
-    p.igual([a.v('87=0'), compara(a, b, 1, {}), a.v('87=0')], ['0', 0, '0'], 'V87=0 l\'apaga abans d\'hora')
-    a.v('87=1|1'); a.o('ble 0'); m = compara(a, b, 2.95, ESPERAT[1, 1])
+    m = [a.v('87=0')]
     for e in (a, b): e.run(.05, 1000, 1000)
-    p.igual([m, compara(a, b, 1, {})], [0, 0], 'Si es talla el Bluetooth, s\'apaga sola als 3 s'); a.o('ble 1')
+    p.igual(m + [compara(a, b, 1), a.v('87=0')], ['0', 0, '0'], 'V87=0 l\'acaba abans d\'hora')
+    f = engega(a, 1, 1); a.o('ble 0')
+    p.igual([compara(a, b, 2.95, f), cua(a, b)], [0, 0], 'Si es talla el Bluetooth, s\'acaba sola als 3 s'); a.o('ble 1')
     mal = []
     for canvi in ('81=1|1|Tira|R:1|G:2', '81=1|1|', '80=1|0', '80=1|30|12|m|Un', '80=1|1|2|m|Un'):
         a.mata(); b.mata(); a, b = parella(p, 'c' + re.sub(r'\W', '', canvi), lambda e: e.v('85=1'))
-        a.v('87=1|1'); compara(a, b, .5, ESPERAT[1, 1])
+        compara(a, b, .3, engega(a, 1, 1))
         for e in (a, b): e.v(canvi); e.run(.05, 1000, 1000)
         x = [e.o('dmx 1 45') for e in (a, b)]
         if x[0] != x[1]: mal.append((canvi, x))
     p.igual(mal, [], 'Canviar o treure l\'element, o treure, moure o escurçar el dispositiu, acaba la prova')
     a.mata(); b.mata()
-    e = amb_tira(p, 'x'); e.v('81=1|2|Motor|E:4|X:5'); e.v('81=1|3|Llum|I:6'); e.v('85=1')
-    p.igual([e.v('87=1|2'), e.v('87=1|1'), e.v('87=1|3')], ['ERROR|atribut', '1|1|30|0', '1|3|30|0'], 'Un element només amb E o X no es pot provar')
-    r = []
-    for t in ('R:255|G:255|B:255|I:255', 'R:255|G:0|B:0|I:255', 'R:255|G:255|B:255|I:200', 'R:255|G:255|B:255|I:199'): e.v('82=1|1|1|' + t); r.append(e.v('87=1|1')[-1])
-    p.igual(r, ['1', '0', '1', '0'], 'Avisa que gairebé no es notarà: blanc ple sí, vermell ple no, blanc a 200 sí, a 199 no')
-    e.v('87=0'); e.run(4); z = e.o('zona nvs3'); e.v('87=1|1'); e.v('89=1|1|0'); e.run(6); p.igual(e.o('zona nvs3'), z, 'Provar i llegir no desa res'); e.mata()
-    e = Evo('nova', p.d / 'volta', RELLOTGE=(2**32 - 1500) * 1000 - 100_000); e.v('11=7'); e.v('80=1|1|12|m|C'); e.v('81=1|1|L|I:1'); e.run(.1)
-    e.v('87=1|1'); e.run(2.9); m = e.dmx(1, 1); e.run(.15); p.igual([m, e.dmx(1, 1)], [[255], [0]], 'La prova dura 3 s també quan millis() fa la volta (cada 49 dies)'); e.mata()
 
 
 if __name__ == '__main__':

@@ -812,22 +812,33 @@ void guardarEnviarValor(int i, int escenaIndex, int nuevoValor) {
 uint8_t dmxData[DMX_PACKET_SIZE];  // índex 0 = start code (sempre 0), 1..N = canals
 
 // ---- Prova d'un element (V87) ----
-// Encén l'element 3 s perquè es pugui reconèixer. Només tapa el que surt pel
-// DMX: valorActual[] es continua calculant a sota, i en acabar surt el que
-// toqui en aquell moment, estigui el cicle com estigui.
-constexpr uint32_t DURADA_PROVA_MS = 3000;
-constexpr uint8_t PROVA_POC_VISIBLE = 200;
+// L'element fa tres pampallugues (mig segon i mig segon) perquè es pugui
+// reconèixer. Comença pel contrari de com es veu: si és fosc, encès; si ja fa
+// molta llum, apagat. Només tapa el que surt pel DMX: valorActual[] es continua
+// calculant a sota, i en acabar surt el que toqui en aquell moment, estigui el
+// cicle com estigui.
+// NO és per a relés, motors ni màquines de fum: caldrà una altra prova.
+constexpr uint32_t PROVA_MIG_MS = 500;
+constexpr uint32_t DURADA_PROVA_MS = 6 * PROVA_MIG_MS;
+constexpr int PROVA_MOLT_ENCES = 128;
 CanalsElement provaCanals;
 int provaDispositiu = 0;  // 0 = cap prova en marxa
 int provaElement = 0;
 uint32_t provaInici = 0;
+bool provaPrimerEnces = true;
 
-// L'estroboscopi queda a 0 perquè no faci pampallugues. Els X no es toquen: no
-// se sap què fan.
-bool valorDeProva(char atribut, uint8_t &valor) {
-  if (atribut == 'X') return false;
-  valor = atribut == 'E' ? 0 : 255;
-  return true;
+// La llum que fa ara l'element, 0-255: el color més alt, reduït per la
+// intensitat si en té canal. Mira el que surt pel DMX, amb prova o sense.
+int llumQueEsVeu(const CanalsElement &el) {
+  int color = -1, intensitat = -1;
+  for (int k = 0; k < el.quants; k++) {
+    const char a = el.atributs[k];
+    const int valor = dmxData[el.canals[k] + 1];
+    if (a == 'I') intensitat = max(intensitat, valor);
+    else if (a != 'E' && a != 'X') color = max(color, valor);
+  }
+  if (color < 0) return max(intensitat, 0);
+  return intensitat < 0 ? color : color * intensitat / 255;
 }
 
 // S'ha de cridar abans de canviar els canals d'un dispositiu (element = 0) o
@@ -838,12 +849,17 @@ void acabaProva(int dispositiu, int element = 0) {
 
 void tapaAmbProva() {
   if (provaDispositiu == 0) return;
-  if (millis() - provaInici >= DURADA_PROVA_MS) {
+  const uint32_t transcorregut = millis() - provaInici;
+  if (transcorregut >= DURADA_PROVA_MS) {
     provaDispositiu = 0;
     return;
   }
+  const bool ences = ((transcorregut / PROVA_MIG_MS) % 2 == 0) == provaPrimerEnces;
   for (int k = 0; k < provaCanals.quants; k++) {
-    valorDeProva(provaCanals.atributs[k], dmxData[provaCanals.canals[k] + 1]);
+    // L'estroboscopi queda a 0 perquè no s'hi barregi. Els X no es toquen: no
+    // se sap què fan.
+    const char a = provaCanals.atributs[k];
+    if (a != 'X') dmxData[provaCanals.canals[k] + 1] = ences && a != 'E' ? 255 : 0;
   }
 }
 
@@ -2882,9 +2898,9 @@ void handleMostraEscena(const String &rawInput) {
 // ---------------------------------------------------------------------------
 // Prova d'un element i lectura d'una escena (v3.1): protocol
 //
-//   V87=n|e      -> "n|e|30|p": encén l'element 30 dècimes de segon. p = 1 si ja
-//                   feia tanta llum que gairebé no es notarà. Una prova nova
-//                   acaba la que hi hagués.
+//   V87=n|e      -> "n|e|30": l'element fa pampallugues 30 dècimes de segon.
+//                   Una prova nova acaba la que hi hagués. No s'ha de fer servir
+//                   en relés, motors ni màquines de fum.
 //   V87=0        -> "0": acaba la prova
 //   V89=s|n|des  -> "s|n|des|segueix|llargada|element|element...": l'escena s
 //                   dels elements del dispositiu n que van després del número
@@ -2915,11 +2931,9 @@ void handleProva(const String &rawInput) {
   CanalsElement el;
   if (!comprovaElement(87, n, e, el)) return;
 
-  bool res = true, pocVisible = true;
+  bool res = true;
   for (int k = 0; k < el.quants; k++) {
-    if (el.atributs[k] == 'E' || el.atributs[k] == 'X') continue;
-    res = false;
-    if (valorActual[el.canals[k]] < PROVA_POC_VISIBLE) pocVisible = false;
+    if (el.atributs[k] != 'E' && el.atributs[k] != 'X') res = false;
   }
   if (res) {
     replyError(87, "atribut");
@@ -2928,9 +2942,9 @@ void handleProva(const String &rawInput) {
   provaCanals = el;
   provaDispositiu = n;
   provaElement = e;
+  provaPrimerEnces = llumQueEsVeu(el) < PROVA_MOLT_ENCES;
   provaInici = millis();
-  const String reply = String(n) + "|" + String(e) + "|" + String((int)(DURADA_PROVA_MS / 100)) +
-                       (pocVisible ? "|1" : "|0");
+  const String reply = String(n) + "|" + String(e) + "|" + String((int)(DURADA_PROVA_MS / 100));
   replyText(87, reply.c_str());
 }
 
