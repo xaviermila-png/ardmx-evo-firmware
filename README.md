@@ -5,8 +5,8 @@ comprovable des de l'app un cop connectat, a Crèdits o Menú Principal).
 
 Equivalent funcional de l'[ARDMX4](https://github.com/xaviermila-png/ardmx4-firmware)
 (Arduino Mega) amb un cor **ESP32**, reduint cost i afegint Bluetooth i persistència
-integrats. Mateixa funcionalitat: 4 escenes DMX amb transicions **pròpies de cada canal**
-(tipus Lineal/Salt/Ease In/Ease Out + percentatge de salt, no compartides entre canals),
+integrats. Mateixa funcionalitat: fins a 8 escenes DMX amb una transició **pròpia de cada element**
+(corba Lineal/Salt/Ease In/Ease Out + inici i final en %) i intensitat a part del color,
 cicle sincronitzat amb música MP3, i control des d'un mòbil per Bluetooth Low Energy (BLE)
 mitjançant el protocol `!Vxx=val$` (framework Virtuino).
 
@@ -16,7 +16,8 @@ mitjançant el protocol `!Vxx=val$` (framework Virtuino).
 - MAX485 amb direcció automàtica per maquinari (DMX per UART, `DMX_NUM_1`)
 - DFPlayer Mini per UART1 (nivells adaptats: divisor de tensió a la línia RX de l'ESP32)
 - Trigger extern (mode Manual) a GPIO4, `INPUT_PULLUP`
-- Persistència NVS (partició integrada de l'ESP32, sense EEPROM externa, ampliada a 64 KB)
+- Persistència NVS (partició integrada de l'ESP32, sense EEPROM externa, ampliada a 64 KB) i, des de la v3,
+  una segona zona `nvs3` de 128 KB: vegeu «Dades de la v3 i tornada a la v2.2»
 
 ## Relació amb els altres firmwares del projecte
 - [`ardmx4-firmware`](https://github.com/xaviermila-png/ardmx4-firmware) — Arduino Mega,
@@ -27,6 +28,17 @@ mitjançant el protocol `!Vxx=val$` (framework Virtuino).
   real (mida de pila del loop task, `DMX_NUM_1` en lloc de `DMX_NUM_2`, límit de freqüència
   d'enviament DMX, persistència NVS en trossos petits amb comprovació de retorn, handshake
   d'identificació de dispositiu).
+
+## Dades de la v3 i tornada a la v2.2
+
+- La primera vegada que s'engega, la v3 llegeix la configuració de la zona `nvs` (v2.2) i la
+  desa convertida a `nvs3`. La zona `nvs` no es toca més, tret del nom Bluetooth i el PIN.
+- Per tornar a la v2.2: `pio run -t upload` des de `main`. Troba la configuració tal com era en
+  el moment de la conversió. Si després es torna a la v3, es reprèn la de `nvs3`.
+- Si `nvs3` falla o està malmesa, s'esborra només `nvs3` i es torna a convertir.
+- **Pendent per publicar la v3:** l'instal·lador només esborra `nvs` (`0x10000`). Per deixar la
+  placa de fàbrica també haurà d'esborrar `nvs3` (`erase_region 0x320000 0x20000`).
+- Proves sense placa: `python proves/pc/prova.py` (Windows amb Visual Studio Build Tools).
 
 ## Instal·lar el firmware sense compilar
 

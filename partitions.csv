@@ -20,3 +20,7 @@
 otadata,  data, ota,     0xe000,   0x2000,
 nvs,      data, nvs,     0x10000,  0x10000,
 app0,     app,  factory, 0x20000,  0x300000,
+# Zona de dades de la v3, separada de "nvs" perquè les dades de la v2.2 es
+# conservin intactes i s'hi pugui tornar. Va DESPRÉS de "nvs": Arduino i NimBLE
+# fan servir la que es diu "nvs". Encara queden 768 KB lliures al final.
+nvs3,     data, nvs,     0x320000, 0x20000,

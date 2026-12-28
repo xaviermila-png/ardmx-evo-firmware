@@ -59,10 +59,12 @@ async function entra(){await envia('!V11=7$!V50=5$');await llegeix();if(!DI&&!no
 const seuEs=d=>d.model==MODEL&&d.canals==CD,fi=d=>d.adr+d.canals-1,nomD=d=>d.nom||'Dispositiu '+d.n,quins=d=>`${nomD(d)}, canals ${d.adr}-${fi(d)}`;
 const trepitja=(d,n)=>`Aquesta adreça trepitja ${d?`«${nomD(d)}», que ocupa els canals ${d.adr}-${fi(d)}`:'el dispositiu '+n}. No s’ha canviat res.`;
 const xoca=(a,menys)=>DS.find(d=>d!=menys&&a<=fi(d)&&d.adr<=a+CD-1);
+// Aquesta pàgina treballa amb els valors que surten per DMX. En una tira RGB, l'EVO dona a V82 el color i la
+// intensitat per separat: aquí es multipliquen, i en desar s'envien els valors finals amb V79.
 async function llegeixElements(n){
  const N=[];
- for(const e of(await mana(81,n,RegExp(`^${n}\\|[\\d,]*$`))).split('|')[1].split(',').filter(Boolean)){const k=`${n}|${e}|`,x=(await mana(81,n+'|'+e,k)).split('|'),v=(await mana(82,k+1,k+'1')).split('|').slice(3).map(t=>+t.split(':')[1]);
-  N.push({d:n,e:+e,nom:x[2],a:x.slice(3).map((t,i)=>({t:t[0],c:+t.slice(2),v:v[i]}))})}
+ for(const e of(await mana(81,n,RegExp(`^${n}\\|[\\d,]*$`))).split('|')[1].split(',').filter(Boolean)){const k=`${n}|${e}|`,x=(await mana(81,n+'|'+e,k)).split('|'),v=Object.fromEntries((await mana(82,k+1,k+'1')).split('|').slice(3).map(t=>[t[0],+t.slice(2)])),at=x.slice(3),virt='I'in v&&!at.some(t=>t[0]=='I');
+  N.push({d:n,e:+e,nom:x[2],a:at.map(t=>({t:t[0],c:+t.slice(2),v:virt&&'RGBW'.includes(t[0])?Math.round(v[t[0]]*v.I/255):v[t[0]]}))})}
  return N.sort((x,y)=>x.a[0].c-y.a[0].c)}
 // Llegeix la llista i els dispositius de l'EVO. Amb "nomes", els elements d'aquell i prou: els dels altres
 // no han canviat. La pàgina només es canvia quan la lectura és sencera.
@@ -137,8 +139,9 @@ $('posa').onclick=prova(async()=>{const a=+$('adr').value,crea=nou,n=crea?lliure
 $('treu').onclick=prova(async()=>{const d=DI;if(!confirm(`Treure «${nomD(d)}» (canals ${d.adr}-${fi(d)}) de l’EVO? Se n’esborraran els elements i els valors. Els altres dispositius no es toquen.`))return;await feina('Traient…',`«${nomD(d)}» tret.`,()=>mana(80,d.n+'|0',d.n+'|'))});
 $('llegeix').onclick=prova(async()=>{await llegeix();msg('Llegit de l’EVO.')});
 // En arrossegar, un sol missatge a l'aire per element: quan torna, s'envia l'últim valor.
+const seguits=x=>[...x.a].sort((p,q)=>p.c-q.c).reduce((o,a)=>{const u=o.at(-1);if(u&&u.at(-1).c+1==a.c)u.push(a);else o.push([a]);return o},[]);
 function mou(x){if(x.vol)x.mes=1;else x.p=envia1(x)}
-async function envia1(x){x.vol=1;try{do{x.mes=0;await mana(82,`${x.d}|${x.e}|1|`+x.a.map(a=>a.t+':'+a.v).join('|'),`${x.d}|${x.e}|1`)}while(x.mes);taula()}catch(e){msg(e.message,1)}finally{x.vol=0}}
+async function envia1(x){x.vol=1;try{do{x.mes=0;for(const r of seguits(x)){const c=DS.find(d=>d.n==x.d).adr+r[0].c-1;await mana(79,`${c}|1|`+r.map(a=>a.v).join('|'),c+'|1|')}}while(x.mes);taula()}catch(e){msg(e.message,1)}finally{x.vol=0}}
 $('gr').oninput=ev=>{const t=ev.target,q=t.dataset;if(q.v){const[i,k]=q.v.split(',');E[i].a[k].v=+t.value;t.nextElementSibling.textContent=t.value;if(esRGB(E[i]))$('gr').querySelector(`[data-c="${i}"]`).value=hex(E[i]);mou(E[i])}
  if(q.c){const x=E[q.c];x.a.forEach((a,k)=>{const p='RGB'.indexOf(a.t);a.v=parseInt(t.value.slice(1+p*2,3+p*2),16);const r=$('gr').querySelector(`[data-v="${q.c},${k}"]`);r.value=a.v;r.nextElementSibling.textContent=a.v});mou(x)}};
 $('gr').onchange=ev=>{const q=ev.target.dataset;if(q.n===undefined)return;const x=E[q.n],nom=net(ev.target.value,15)||nomPerDefecte(x);prova(async()=>{const r=(await posaElement(x.d,x.e,nom,x.a.map(a=>[a.t,a.c]))).split('|');x.nom=ev.target.value=r[2];taula();msg('Nom desat.')})()};

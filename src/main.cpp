@@ -1,7 +1,7 @@
 /*
   ARDMX EVO — firmware ESP32
-  Equivalent funcional de l'ARDMX4 (Arduino Mega): controlador DMX512 amb 4
-  escenes i transicions, cicle sincronitzat amb música MP3 (DFPlayer Mini),
+  Equivalent funcional de l'ARDMX4 (Arduino Mega): controlador DMX512 amb fins a
+  8 escenes i transicions, cicle sincronitzat amb música MP3 (DFPlayer Mini),
   controlat per BLE (GATT) amb el mateix protocol de trames `!Vxx=valor$` /
   `!Vxx=?$` que ja fan servir l'ARDMX4 i l'ARDMX One.
 
@@ -30,13 +30,13 @@
   sendFrame() fragmenta les respostes llargues (V69, V71) en trossos de mida
   MTU; els bytes rebuts per BLE (tasca pròpia de l'stack, no loop()) es
   passen per una cua FreeRTOS (bleRxQueue) perquè processFrame()/
-  handleWrite() i tota la resta d'estat global (V[], canalsData...) seguint
+  handleWrite() i tota la resta d'estat global (V[], valorsCanal...) seguint
   tocant-se només des de loop(), mai des del callback onWrite() — encara més
   important aquí que a l'ARDMX One, ja que l'estat de cicle/escenes d'aquest
   firmware és molt més gran i una condició de carrera hi seria molt pitjor.
 
   La lògica de cicle/escenes/transicions (NouCicle, CanviEstat,
-  AvancarCicleSiCal, cridaTransicio, GravacioIntervals...) i la gestió del
+  AvancarCicleSiCal, GravacioIntervals...) i la gestió del
   DFPlayer (Reproductor, GestioDFPlayer) estan portades gairebé literalment
   del Mega (ARDMX4.ino V4.18) — és la font de la veritat funcional, no s'ha
   reinventat res. El que canvia és tot el que depenia del maquinari del
@@ -53,16 +53,18 @@
     V01-V03  valor actual (0-255) dels 3 canals "visibles"
     V04-V06  número de canal DMX assignat a cada un d'ells
     V07      avança/retrocedeix de grup de 3 canals (-1/0/+1)
-    V09      escena activa (1-4)
-    V10      estat actual del cicle (1-8, 0 = aturat)
+    V09      escena activa (1-8)
+    V10      estat actual del cicle (1-16, 0 = aturat)
     V11      selector principal (1=Automàtic,2=Trigger,3-6=Escena fixa,7=Config)
     V12/V13  Play/Pausa (pantalla de Cicle)
     V14/V15  temps transcorregut / temps total del cicle (s)
     V16      volum DFPlayer (0-30)
-    V18      nombre d'escenes actives (1-4)
-    V21-V28  temps acumulats dels 8 períodes del cicle (s)
+    V18      nombre d'escenes actives per a l'app v2: mai més de 4, encara que
+             n'hi hagi més. El nombre real el dona V84
+    V21-V28  temps acumulats dels 8 primers períodes del cicle (s). Amb més de
+             4 escenes no es poden canviar des d'aquí (vegeu V84)
     V31-V33  (retirat) antic mode de transició global dels 3 canals visibles
-             — cada canal té ara les seves 4 transicions pròpies (vegeu V71)
+             — cada canal té ara les seves transicions pròpies (V71 i V83)
     V35      ordre de canvi d'escena activa (delta)
     V39      MAX_CANALS (510, constant)
     V40      nombre de canals actius (1-510)
@@ -74,23 +76,25 @@
     V65-V67  nom (text) del canal DMX assignat a cada slot 1-3
     V68      nom del pessebre (text)
     V69      descripció (text)
-    V71      consulta/assignació massiva d'UN canal explícit: els 4 valors
-             d'escena I les 4 transicions pròpies (tipus+%salt) de cop, més
+    V71      consulta/assignació massiva d'UN canal explícit: els valors FINALS
+             de les escenes 1-4 I les 4 primeres transicions (tipus+%salt), més
              el nom — no toca la selecció dels sliders:
                V71=N                                          -> consulta
                V71=N|v1|v2|v3|v4|t1|s1|t2|s2|t3|s3|t4|s4|nom  -> assigna
              Resposta sempre "v1|v2|v3|v4|t1|s1|t2|s2|t3|s3|t4|s4|nom".
-    V79      (v3) valors de canals consecutius d'UNA escena, sense passar per
+    V79      (v3) valors FINALS de canals consecutius d'UNA escena, sense passar per
              la finestra de 3 sliders ni tocar transicions ni noms. Pensat per
              a un element sencer (1 canal, RGB, RGBW...) i per arrossegar un
              control en directe:
                V79=canal|escena|v1|v2|...  (d'1 a 16 valors)
              Si l'escena és l'activa, es veu a l'instant. Resposta amb els
-             valors desats, "canal|escena|v1|v2|...", o "ERROR" si el canal,
-             l'escena o el nombre de valors no són bons (i no es desa res).
+             valors desats, "canal|escena|v1|v2|...", o "ERROR|motiu" (i no
+             es desa res).
     V80-V82  (v3) xarxa de dispositius: què hi ha connectat, quins elements té
              cada dispositiu, quins atributs té cada element i quin canal
              governa cada atribut. Vegeu la secció "Xarxa de dispositius".
+    V83-V85  (v3) transicions dels elements, nombre, noms i durades de les
+             escenes, i ensenyar una escena. Vegeu "Transicions i escenes".
     V77      consulta/assignació massiva d'UN event explícit (0-9) — un so
              puntual (advertise) i/o un canal forçat a un valor en un moment
              concret del cicle, vegeu la secció "Events". Mateix patró que
@@ -125,6 +129,8 @@ SET_LOOP_TASK_STACK_SIZE(16 * 1024);
 #include <freertos/FreeRTOS.h>
 #include <freertos/queue.h>
 #include <Preferences.h>
+#include <esp_timer.h>
+#include <nvs_flash.h>
 #include <DFRobotDFPlayerMini.h>
 
 // ---------------------------------------------------------------------------
@@ -169,6 +175,15 @@ constexpr int MAX_CHANNEL_NAME_LENGTH = 15;
 constexpr int MAX_PESSEBE_NAME_LENGTH = 96;
 constexpr int MAX_DESCRIPTION_LENGTH = 384;
 
+// ---- Escenes i cicle (v3) ----
+constexpr int MAX_ESCENES = 8;
+constexpr int MAX_FASES = MAX_ESCENES * 2;  // escena, transició, escena, transició...
+constexpr int ESCENES_V2 = 4;               // les que coneix l'app v2 (V18, V21-V28, V71)
+constexpr int FASES_V2 = ESCENES_V2 * 2;
+constexpr int MAX_NOM_ESCENA = 24;
+constexpr uint16_t DURADA_DEFECTE_DS = 50;      // dècimes de segon
+constexpr uint32_t MAX_CICLE_DS = 70UL * 600;   // 70 minuts
+
 const char *FIRMWARE_VERSION_TEXT = "ARDMX EVO v3.0";
 
 // PIN de connexió — opcional (String buida = desactivat, comportament de
@@ -190,7 +205,8 @@ String buildIdentifyJson() {
   String json = "{\"tipus\":\"ARDMX_EVO\",\"firmware\":\"3.0.0\",";
   json += "\"num_canals_max\":510,\"pin\":";
   json += (storedPin.length() > 0) ? "true" : "false";
-  json += "}";
+  json += ",\"escenes_max\":" + String(MAX_ESCENES);
+  json += ",\"dispositius_max\":32}";
   return json;
 }
 
@@ -238,76 +254,108 @@ HardwareSerial dfSerial(2);
 constexpr int V_SIZE = 60;
 float V[V_SIZE];
 
-// ---- Transicions globals (substitueixen el mode per canal 0/1/2) ----
-// Cada transició s'aplica a TOTS els canals alhora durant el pas d'escena
-// i+1 -> ((i+1)%4)+1. SALT és l'únic tipus que fa servir saltPercent
-// (percentatge del temps de la transició en què es produeix el salt
-// instantani); la resta l'ignoren.
+// ---- Transicions ----
+// transicions[canal][t]: de l'escena t+1 a la següent (l'última torna a la 1).
+// Abans d'inici% es manté el valor vell i després de fi%, el nou. SALT és
+// inici == fi. Tots els canals d'un element porten la mateixa transició.
 enum TipusTransicio : uint8_t { LINEAL = 0, SALT = 1, EASE_IN = 2, EASE_OUT = 3 };
 
 struct Transicio {
-  TipusTransicio tipus;
-  uint8_t saltPercent;  // 0-100, només rellevant si tipus==SALT
+  uint16_t tipus : 2;
+  uint16_t inici : 7;  // 0-100
+  uint16_t fi : 7;     // 0-100, >= inici
 };
+static_assert(sizeof(Transicio) == 2, "Transicio ha d'ocupar 2 bytes");
+// Un memset a 0 donaria inici = fi = 0, és a dir, un salt immediat.
+constexpr Transicio TRANSICIO_DEFECTE = {LINEAL, 0, 100};
+
+// Progrés d'una transició: 0-100000, perquè una finestra d'inici-fi estreta
+// encara tingui 1000 passos per cada 1 %.
+constexpr uint32_t PROGRES_COMPLET = 100000;
 
 // Interpola el valor (0-255) d'un canal entre l'escena origen (v0) i destí
-// (v1) segons el progrés de la transició (t_pct, 0-1000 mil·lèsimes). Tot en
-// enters (sense floats) per eficiència a l'ESP32.
-uint8_t interpolar(uint8_t v0, uint8_t v1, uint16_t t_pct, TipusTransicio tipus, uint8_t salt_pct) {
-  switch (tipus) {
-    case SALT:
-      return (t_pct < (uint16_t)salt_pct * 10) ? v0 : v1;
-    case EASE_OUT: {
-      // Ràpid al principi, s'alenteix al final: f(t) = 1-(1-t)^2
-      int32_t inv = 1000 - (int32_t)t_pct;
-      int32_t f = 1000 - (inv * inv) / 1000;
-      return (uint8_t)(v0 + ((int32_t)(v1 - v0) * f) / 1000);
-    }
-    case EASE_IN: {
-      // Lent al principi, accelera al final: f(t) = t^2
-      int32_t f = ((int32_t)t_pct * t_pct) / 1000;
-      return (uint8_t)(v0 + ((int32_t)(v1 - v0) * f) / 1000);
-    }
-    case LINEAL:
-    default:
-      return (uint8_t)(v0 + ((int32_t)(v1 - v0) * t_pct) / 1000);
+// (v1). Tot en enters. Amb 0-100 % dona els mateixos valors que la v2.2.
+uint8_t interpolar(uint8_t v0, uint8_t v1, uint32_t progres, const Transicio &tr) {
+  const uint32_t inici = tr.inici * (PROGRES_COMPLET / 100);
+  const uint32_t fi = tr.fi * (PROGRES_COMPLET / 100);
+  if (progres >= fi) return v1;
+  if (progres <= inici || tr.tipus == SALT) return v0;
+
+  const int32_t t = (progres - inici) / (tr.fi - tr.inici);  // 0-1000 dins de la finestra
+  int32_t f = t;
+  if (tr.tipus == EASE_OUT) {
+    // Ràpid al principi, s'alenteix al final: f(t) = 1-(1-t)^2
+    f = 1000 - ((1000 - t) * (1000 - t)) / 1000;
+  } else if (tr.tipus == EASE_IN) {
+    // Lent al principi, accelera al final: f(t) = t^2
+    f = (t * t) / 1000;
   }
+  return (uint8_t)(v0 + ((int32_t)(v1 - v0) * f) / 1000);
 }
 
-// ---- Paràmetres generals (equivalent de ParametresGenerals del Mega) ----
+// ---- Paràmetres generals ----
 struct ParametresGenerals {
-  int EscenaActiva;
-  int NumeroEscenes;
-  int NumeroMusica;
-  int NivellVolum;
-  int EstatSelector;
-  uint32_t tempsPeriodes[8];  // microsegons
-  int NumeroCanals;
+  int32_t EscenaActiva;
+  int32_t NumeroEscenes;
+  int32_t NumeroMusica;
+  int32_t NivellVolum;
+  int32_t EstatSelector;
+  int32_t NumeroCanals;
+  uint16_t durades[MAX_FASES];  // dècimes de segon, mínim 1
 };
 ParametresGenerals Parametres;
 bool paramsDirty = false;
 
-// ---- Dades de canal: 4 valors (0-255) I les 4 transicions (tipus+%salt)
-// PRÒPIES de cada canal — ja NO hi ha un mode per canal (0/1/2) ni
-// transicions globals compartides: cada canal DMX pot fer, p.ex., un SALT
-// sobtat mentre un altre fa un LINEAL suau durant la mateixa transició
-// d'escena.
-struct CanalData {
-  uint8_t valors[4];
-  Transicio transicions[4];  // transicions[i]: escena i+1 -> escena ((i+1)%4)+1
+char nomsEscena[MAX_ESCENES][MAX_NOM_ESCENA + 1];
+bool nomsEscenaDirty = false;
+
+// ---- Dades de canal ----
+// El que surt per DMX a l'escena s és color[s] x intensitat[s] / 255.
+//   - Canal d'un element amb intensitat virtual (R, G i B sense I): color i
+//     intensitat són independents, i la intensitat és la mateixa a tots els
+//     canals de color de l'element.
+//   - Qualsevol altre canal: intensitat = 255 i color = valor final.
+struct ValorsCanal {
+  uint8_t color[MAX_ESCENES];
+  uint8_t intensitat[MAX_ESCENES];
 };
-CanalData canalsData[CHANNEL_BUFFER_SIZE];
-float valorActual[CHANNEL_BUFFER_SIZE];  // valor DMX que s'està enviant ara mateix (per la interpolació)
-bool canalsDirty = false;
-// Quins dels 16 trossos NVS tenen canvis pendents — editar UN canal (p.ex.
-// arrossegar un slider o canviar-li la transició) només toca 1-2 trossos,
-// pero saveCanals() reescrivia sempre els 16 sencers a cada desat
-// debounced. Cada escriptura NVS bloqueja loop()/DMX uns ms; amb
-// SAVE_DEBOUNCE_MS tan curt (500ms) i 16 trossos sencers a cada desat, un
-// simple ús normal (moure sliders, canviar transicions) es notava com un
-// petit "encallament" periòdic. Ara saveCanals()/saveNames() només
-// reescriuen els trossos marcats aquí (mateix mecanisme a ardmx-one-firmware).
-bool canalsChunkDirty[CHANNEL_CHUNK_COUNT] = {false};
+ValorsCanal valorsCanal[CHANNEL_BUFFER_SIZE];
+Transicio transicions[CHANNEL_BUFFER_SIZE][MAX_ESCENES];
+uint8_t valorActual[CHANNEL_BUFFER_SIZE];  // valor DMX que s'està enviant ara mateix
+// Trossos NVS de 32 canals pendents de desar (un bit per tros). Reescriure
+// només els tocats evita bloquejar loop()/DMX més del compte.
+uint32_t valorsPendents = 0;
+uint32_t transicionsPendents = 0;
+
+// ---- Xarxa de dispositius (v3): dades ----
+//
+// Dispositiu: aparell de la xarxa DMX (número, adreça, canals, model, nom).
+// Element:    allò que volem que faci una cosa (una tira, un focus, un llum).
+// Atribut:    característica d'un element: I intensitat, R vermell, G verd,
+//             B blau, W blanc, E estroboscopi, X no determinat.
+//
+// La relació es guarda des del canal: per a cada canal DMX, quin atribut de
+// quin element de quin dispositiu governa. El nom d'un element és el nom del
+// seu primer canal: així les pantalles v2 el mostren sense cap canvi.
+constexpr int MAX_DISPOSITIUS = 32;
+constexpr int MAX_NOM_DISPOSITIU = 24;
+constexpr int MAX_MODEL = 32;
+
+struct Dispositiu {
+  uint16_t adreca;  // 1-510; 0 = lloc lliure
+  uint16_t canals;
+  char model[MAX_MODEL + 1];  // codi del catàleg
+  char nom[MAX_NOM_DISPOSITIU + 1];
+};
+struct GovernCanal {
+  uint8_t dispositiu;  // 1-32; 0 = el canal no és de cap element
+  uint8_t element;     // 1-255, dins del dispositiu
+  char atribut;
+};
+Dispositiu dispositius[MAX_DISPOSITIUS];
+GovernCanal govern[CHANNEL_BUFFER_SIZE];
+uint32_t dispositiusPendents = 0;  // un bit per dispositiu
+uint32_t governPendent = 0;        // un bit per tros de 32 canals
 
 char channelNames[CHANNEL_BUFFER_SIZE][MAX_CHANNEL_NAME_LENGTH + 1];
 bool namesDirty = false;
@@ -368,19 +416,18 @@ String EstatPlay = "Stop";
 bool cicloEnCurso = false;
 bool triggerAnterior = false;
 
-int num_periodes = NumeroEscenes * 2;
-uint32_t Temps[8];             // durada de cada període, microsegons
-uint32_t TempsAcumulat[8];     // temps acumulat (per validar seqüència), segons
-uint32_t tiempoTotalCiclo = 0; // microsegons
+// Temps del cicle, en microsegons de 64 bits: micros() (32 bits) fa la volta
+// als 71 minuts.
+uint64_t iniciFase = 0, iniciCicle = 0;
+uint64_t tempsActualEstat = 0;  // transcorregut de la fase; en pausa queda congelat
+uint64_t tempsActualCicle = 0;
+uint64_t ultimCalculTransicio = 0;
+constexpr uint32_t INTERVAL_TRANSICIO_US = 10000;
+int EstatActual = 0;    // fase del cicle: parell = escena fixa, senar = transició
+int estatMostrat = 0;   // fase que es veu quan no hi ha cap cicle en marxa
+float tempsMostrat[FASES_V2];  // temps acumulats (s) que l'app v2 veu a V21-V28
 
-uint32_t tempsActualEstat = 0, referenciaTempsEstat = 0;
-uint32_t tempsActualCicle = 0, referenciaTempsCicle = 0;
-uint32_t tempsActualTransicio = 0, referenciaTempsTransicio = 0;
-uint32_t contadorPuntTransicio = 0, numeroPuntsTransicio = 0;
-constexpr uint32_t tempsCiclesTransicio = 10000;  // microsegons, >= 10000
-int EstatActual = 0, EstatAntic = 0;
-
-uint32_t pausaCicleInici = 0;  // per descomptar la pausa dels rellotges del cicle en reprendre
+uint64_t pausaCicleInici = 0;  // per descomptar la pausa dels rellotges del cicle en reprendre
 
 String text1 = " ";  // estat/error, mostrat a l'app (V61)
 
@@ -404,9 +451,11 @@ String btFrameBuffer;
 String btDeviceName;
 
 // Declaracions avançades (definides més avall, calen per l'ordre de crida)
-void markCanalsDirty(int channelIndex0);
 void markNamesDirty(int channelIndex0 = -1);
 void markParamsDirty();
+void recalcularCanalNormal(int i);
+void aplicarSelector(int estat);
+void mostraCanalsCanviats(int primer0, int quants, int escena);
 void replyText(int index, const char *text);
 
 // ---------------------------------------------------------------------------
@@ -595,60 +644,165 @@ Reproductor *miReproductor;
 // persistència EEPROM incrustada.
 // ---------------------------------------------------------------------------
 
-// Aplica directament el valor d'una escena fixa al canal i el transmet.
-// Rep un "estat" de cicle (0-7: parell=escena fixa, senar=transició), no un
-// índex d'escena directe — tots els punts de crida (NouCicle, CanviEstat,
-// aplicarSelector des d'Escenes()/EstatSelector) passen EstatActual o un
-// valor derivat d'ell sense dividir per 2, igual que feia originalment
-// `actualizarCanalsFix()` al Mega (`valores[EstatActual/2]`). Sense aquesta
-// divisió, l'escena 2 llegia els valors de l'escena 3 i les escenes 3/4
-// llegien fora dels límits de `valors[4]` (mida 4) — confirmat en maquinari
-// real: canviar d'escena barrejava valors d'altres escenes.
+// Valor que surt per DMX d'un canal a l'escena s (0-7), arrodonit.
+uint8_t valorFinal(int i, int s) {
+  const ValorsCanal &c = valorsCanal[i];
+  return (uint8_t)(((uint16_t)c.color[s] * c.intensitat[s] + 127) / 255);
+}
+
+bool cicleEnMarxa() { return EstatSelector == 1 || cicloEnCurso; }  // també en pausa
+
+void marcaValors(int i) {
+  valorsPendents |= 1UL << (i / CHANNEL_CHUNK_SIZE);
+  lastChangeMillis = millis();
+}
+
+void marcaTransicions(int i) {
+  transicionsPendents |= 1UL << (i / CHANNEL_CHUNK_SIZE);
+  lastChangeMillis = millis();
+}
+
+void posaCanalPerDefecte(int i) {
+  for (int s = 0; s < MAX_ESCENES; s++) {
+    valorsCanal[i].color[s] = 0;
+    valorsCanal[i].intensitat[s] = 255;
+    transicions[i][s] = TRANSICIO_DEFECTE;
+  }
+}
+
+// ---- Elements i intensitat virtual ----
+
+constexpr int MAX_ATRIBUTS = 20;
+
+struct CanalsElement {
+  int canals[MAX_ATRIBUTS];  // 0-based, en ordre
+  char atributs[MAX_ATRIBUTS];
+  int quants;
+  bool virt;  // té R, G i B però cap I
+};
+
+bool esDeColor(char a) { return a == 'R' || a == 'G' || a == 'B' || a == 'W'; }
+
+bool teIntensitatVirtual(const char *atributs, int quants) {
+  bool r = false, g = false, b = false, i = false;
+  for (int k = 0; k < quants; k++) {
+    if (atributs[k] == 'R') r = true;
+    if (atributs[k] == 'G') g = true;
+    if (atributs[k] == 'B') b = true;
+    if (atributs[k] == 'I') i = true;
+  }
+  return r && g && b && !i;
+}
+
+// false si l'element no existeix.
+bool llegeixElement(int n, int e, CanalsElement &el) {
+  const Dispositiu &d = dispositius[n - 1];
+  el.quants = 0;
+  for (int i = d.adreca - 1; d.adreca > 0 && i < d.adreca - 1 + d.canals; i++) {
+    if (govern[i].dispositiu != n || govern[i].element != e || el.quants >= MAX_ATRIBUTS) continue;
+    el.canals[el.quants] = i;
+    el.atributs[el.quants++] = govern[i].atribut;
+  }
+  el.virt = teIntensitatVirtual(el.atributs, el.quants);
+  return el.quants > 0;
+}
+
+// Separa els valors finals d'una escena en color i intensitat. Tornar a
+// multiplicar dona exactament els mateixos valors. finals[k] és el del canal
+// el.canals[k]. Si tot és 0, el color que hi havia es conserva.
+void separaColor(const CanalsElement &el, const uint8_t *finals, int s) {
+  int maxim = 0;
+  for (int k = 0; k < el.quants; k++) {
+    if (esDeColor(el.atributs[k])) maxim = max(maxim, (int)finals[k]);
+  }
+  for (int k = 0; k < el.quants; k++) {
+    if (!esDeColor(el.atributs[k])) continue;
+    ValorsCanal &c = valorsCanal[el.canals[k]];
+    c.intensitat[s] = maxim;
+    if (maxim > 0) c.color[s] = (finals[k] * 255 + maxim / 2) / maxim;
+    marcaValors(el.canals[k]);
+  }
+}
+
+// Entrada de valors finals (V71, V79 i els controls de l'app v2) a l'escena s.
+// Si el valor final ja és el que hi ha, no es recalcula res: a intensitats
+// baixes, refer el color a partir del valor final el faria malbé.
+void posaFinals(const int *canals, const uint8_t *finals, int quants, int s) {
+  for (int k = 0; k < quants; k++) {
+    const int i = canals[k];
+    const GovernCanal &g = govern[i];
+    CanalsElement el;
+    if (g.dispositiu == 0 || !esDeColor(g.atribut) || !llegeixElement(g.dispositiu, g.element, el) ||
+        !el.virt) {
+      valorsCanal[i].color[s] = finals[k];
+      valorsCanal[i].intensitat[s] = 255;
+      marcaValors(i);
+      continue;
+    }
+    uint8_t f[MAX_ATRIBUTS];
+    bool canvia = false;
+    for (int j = 0; j < el.quants; j++) {
+      f[j] = valorFinal(el.canals[j], s);
+      for (int m = 0; m < quants; m++) {
+        if (canals[m] != el.canals[j] || !esDeColor(el.atributs[j]) || f[j] == finals[m]) continue;
+        f[j] = finals[m];
+        canvia = true;
+      }
+    }
+    if (canvia) separaColor(el, f, s);
+  }
+}
+
+// Posa la transició t (0-7) a tots els canals de l'element del canal i, o
+// només a ell si no és de cap element.
+void posaTransicio(int i, int t, const Transicio &tr) {
+  CanalsElement el;
+  if (govern[i].dispositiu == 0 || !llegeixElement(govern[i].dispositiu, govern[i].element, el)) {
+    el.canals[0] = i;
+    el.quants = 1;
+  }
+  for (int k = 0; k < el.quants; k++) {
+    transicions[el.canals[k]][t] = tr;
+    marcaTransicions(el.canals[k]);
+  }
+}
+
+// ---- Sortida ----
+
+// Aplica el valor d'una escena fixa. Rep una fase del cicle (parell = escena,
+// senar = transició), no un índex d'escena.
 void actualizarCanalFix(int i, int estat) {
   if (canalForcatPerEvent[i] != -1) return;  // un event té el control d'aquest canal ara mateix
-  const int escenaIndex = estat / 2;
-  valorActual[i] = canalsData[i].valors[escenaIndex];
+  valorActual[i] = valorFinal(i, estat / 2);
 }
 
-// Un pas d'interpolació entre l'escena origen i la següent, segons el tipus
-// de transició PRÒPIA d'aquest canal (canalsData[i].transicions[escenaIndex])
-// — substitueix l'antic mode per canal (0/1/2), però ara cada canal té el
-// seu propi tipus/percentatge, no un de compartit per tots. t_pct (0-1000)
-// és el progrés ja calculat per cridaTransicio(), compartit per tots els
-// canals d'aquest tick (només el tipus de corba varia per canal).
-void actualizarCanalTransicio(int i, int estatActual, uint16_t t_pct) {
+// Un pas de la transició de la fase estatActual, segons la transició pròpia
+// d'aquest canal. Després de l'última escena activa es torna a la 1.
+void actualizarCanalTransicio(int i, int estatActual, uint32_t progres) {
   if (canalForcatPerEvent[i] != -1) return;  // un event té el control d'aquest canal ara mateix
-  const int escenaIndex = estatActual / 2;  // mateixa divisió que actualizarCanalFix (bug-fix #1)
-  const uint8_t v0 = canalsData[i].valors[escenaIndex];
-  // % NumeroEscenes (no % 4 fix): amb menys de 4 escenes actives, la
-  // darrera transició torna a l'escena 1, no a la següent posició fixa
-  // de l'array (que podria ser una escena inactiva/no configurada).
-  const uint8_t v1 = canalsData[i].valors[(escenaIndex + 1) % NumeroEscenes];
-  const Transicio &tr = canalsData[i].transicions[escenaIndex];
-  valorActual[i] = interpolar(v0, v1, t_pct, tr.tipus, tr.saltPercent);
+  const int s = estatActual / 2;
+  valorActual[i] = interpolar(valorFinal(i, s), valorFinal(i, (s + 1) % NumeroEscenes), progres,
+                              transicions[i][s]);
 }
 
-// canalForcatPerEvent guard aquí també: sense això, RecuperarValorsCanals()
-// (cridada en navegar d'escena, obrir la pantalla de canals...) esborraria
-// el valor forçat per un event si el canal afectat coincideix amb un dels 3
-// sliders visibles (Canal_1/2/3) — mateix problema, mateixa solució, que
-// l'app sobreescrivint per error un valor important amb el que tenia desat
-// (vegeu el comentari de handleChannelBulk() sobre aquest mateix patró).
+// Mostra una escena en un canal. Amb el cicle en marxa mana el cicle: només es
+// refresca el que toca ara, per si les dades del canal han canviat.
 void enviarCanalEscena(int i, int escenaIndex) {
-  if (escenaIndex < 0 || escenaIndex >= 4) return;
+  if (escenaIndex < 0 || escenaIndex >= MAX_ESCENES) return;
+  if (cicleEnMarxa()) {
+    recalcularCanalNormal(i);
+    return;
+  }
   if (canalForcatPerEvent[i] != -1) return;
-  valorActual[i] = canalsData[i].valors[escenaIndex];
+  valorActual[i] = valorFinal(i, escenaIndex);
 }
 
-// Assigna un valor a una escena concreta d'un canal, des de l'edició en
-// directe dels 3 sliders visibles (V01-03) — desa immediatament (com feia
-// el Mega), a diferència de la resta de canals d'una assignació massiva
-// (V71) que no desen fins que se'ls demana explícitament.
+// Edició en directe dels 3 sliders visibles de l'app v2 (V01-03).
 void guardarEnviarValor(int i, int escenaIndex, int nuevoValor) {
-  if (escenaIndex < 0 || escenaIndex >= 4) return;
-  canalsData[i].valors[escenaIndex] = constrain(nuevoValor, 0, 255);
-  valorActual[i] = canalsData[i].valors[escenaIndex];
-  markCanalsDirty(i);
+  if (escenaIndex < 0 || escenaIndex >= MAX_ESCENES) return;
+  const uint8_t valor = constrain(nuevoValor, 0, 255);
+  posaFinals(&i, &valor, 1, escenaIndex);
+  enviarCanalEscena(i, escenaIndex);
 }
 
 // ---------------------------------------------------------------------------
@@ -668,7 +822,7 @@ void dmxInit() {
 // buffer DMX i l'envia. Es crida com a màxim cada DMX_SEND_INTERVAL_MS.
 void dmxSendFrame() {
   for (int i = 0; i < numeroCanals; i++) {
-    dmxData[i + 1] = (uint8_t)constrain((int)valorActual[i], 0, 255);
+    dmxData[i + 1] = valorActual[i];
   }
   const int packetSize = numeroCanals + 1;
   dmx_write(DMX_PORT, dmxData, packetSize);
@@ -694,39 +848,64 @@ void apagarTotsElsCanals() {
 // Persistència (NVS)
 // ---------------------------------------------------------------------------
 
-void loadParams() {
-  prefs.begin("ardmxevo", false);
-  if (prefs.isKey("params")) {
-    const size_t bytesRead = prefs.getBytes("params", &Parametres, sizeof(Parametres));
-    if (bytesRead != sizeof(Parametres)) {
-      Serial.println(F("ERROR llegint paràmetres — es descarten."));
-      memset(&Parametres, 0, sizeof(Parametres));
-    }
-  } else {
-    memset(&Parametres, 0, sizeof(Parametres));
-  }
-  prefs.end();
+// Des de la v3 hi ha dues zones:
+//   nvs   (64 KB)  la de la v2.2. D'aquí només es llegeixen les dades antigues,
+//                  per convertir-les. No s'hi escriu ni s'hi esborra res, tret
+//                  del nom Bluetooth i el PIN, que són compartits. Així, tornar
+//                  a la v2.2 troba la configuració com era.
+//   nvs3  (128 KB) tota la configuració de la v3. La marca "conversio" es posa
+//                  al final de tot de la conversió: si es talla el corrent a
+//                  mitges, es torna a començar.
+constexpr const char *PARTICIO_V3 = "nvs3";
+bool nvs3Operativa = false;
 
-  if (Parametres.NumeroEscenes < 1 || Parametres.NumeroEscenes > 4) {
-    // Primer arrencada o dada invàlida: valors de fàbrica.
-    Parametres.EscenaActiva = 1;
-    Parametres.NumeroEscenes = 4;
-    Parametres.NumeroMusica = 0;
-    Parametres.NivellVolum = 20;
-    Parametres.EstatSelector = 7;
-    for (int i = 0; i < 8; i++) Parametres.tempsPeriodes[i] = 5000000UL;
-    Parametres.NumeroCanals = DEFAULT_NUMERO_CANALS;
-  }
-  Parametres.NumeroCanals = constrain(Parametres.NumeroCanals, 1, MAX_CANALS);
+bool obreNvs3() { return nvs3Operativa && prefs.begin("ardmxevo", false, PARTICIO_V3); }
+
+// Esborra NOMÉS la zona de la v3; mai nvs_flash_erase(), que és l'antiga.
+bool reiniciaNvs3() {
+  Serial.println(F("[NVS] es reinicia la zona nvs3"));
+  nvs_flash_deinit_partition(PARTICIO_V3);
+  nvs3Operativa = nvs_flash_erase_partition(PARTICIO_V3) == ESP_OK &&
+                  nvs_flash_init_partition(PARTICIO_V3) == ESP_OK;
+  return nvs3Operativa;
 }
 
-void saveParams() {
-  prefs.begin("ardmxevo", false);
-  if (prefs.putBytes("params", &Parametres, sizeof(Parametres)) != sizeof(Parametres)) {
-    Serial.println(F("ERROR desant paràmetres a NVS"));
+bool desaBlob(const String &clau, const void *dades, size_t mida) {
+  if (prefs.putBytes(clau.c_str(), dades, mida) == mida) return true;
+  Serial.printf("[NVS] ERROR desant %s\n", clau.c_str());
+  return false;
+}
+
+// false, sense tocar res, si la clau no hi és o no té la mida esperada.
+bool llegeixBlob(const String &clau, void *dades, size_t mida) {
+  return prefs.isKey(clau.c_str()) && prefs.getBytesLength(clau.c_str()) == mida &&
+         prefs.getBytes(clau.c_str(), dades, mida) == mida;
+}
+
+void parametresPerDefecte() {
+  memset(&Parametres, 0, sizeof(Parametres));
+  Parametres.EscenaActiva = 1;
+  Parametres.NumeroEscenes = 4;
+  Parametres.NivellVolum = 20;
+  Parametres.EstatSelector = 7;
+  for (int f = 0; f < MAX_FASES; f++) Parametres.durades[f] = DURADA_DEFECTE_DS;
+  Parametres.NumeroCanals = DEFAULT_NUMERO_CANALS;
+}
+
+bool parametresBons() {
+  for (int f = 0; f < MAX_FASES; f++) {
+    if (Parametres.durades[f] < 1) return false;
   }
-  prefs.end();
+  return Parametres.NumeroEscenes >= 1 && Parametres.NumeroEscenes <= MAX_ESCENES &&
+         Parametres.NumeroCanals >= 1 && Parametres.NumeroCanals <= MAX_CANALS;
+}
+
+bool saveParams() {
   paramsDirty = false;
+  if (!obreNvs3()) return false;
+  const bool be = desaBlob("params", &Parametres, sizeof(Parametres));
+  prefs.end();
+  return be;
 }
 
 void markParamsDirty() {
@@ -734,165 +913,70 @@ void markParamsDirty() {
   lastChangeMillis = millis();
 }
 
-// Trossos de 32 canals (256 bytes/tros: 32 × 8 bytes de CanalData) — mai
-// un blob únic (nvs_set_blob té un límit pràctic de pocs KB per entrada,
-// confirmat que falla en silenci si es supera, vegeu ARDMX One).
-void loadCanals() {
-  prefs.begin("ardmxevo", false);
-  const size_t chunkBytes = CHANNEL_CHUNK_SIZE * sizeof(CanalData);
-  Serial.printf("[NVS] loadCanals: chunkBytes=%u sizeof(CanalData)=%u\n", (unsigned)chunkBytes,
-                (unsigned)sizeof(CanalData));
-  // Validació per tros independent, NO tot-o-res: abans, un sol tros amb
-  // la mida antiga (p.ex. desat abans que CanalData guanyés
-  // transicions[4]) feia caure TOT canalsData a 0, esborrant també els
-  // trossos correctes — i com que saveCanals() ara només reescriu els
-  // trossos tocats (canalsChunkDirty[]), un tros mai editat es podia
-  // quedar amb la mida antiga indefinidament. Confirmat en maquinari real
-  // (ardmx-one-firmware, mateix bug): valors/noms/transicions ja editats
-  // van desaparèixer sencers en arrencar de nou.
-  for (int chunk = 0; chunk < CHANNEL_CHUNK_COUNT; chunk++) {
-    const String key = "chv" + String(chunk);
-    void *dest = &canalsData[chunk * CHANNEL_CHUNK_SIZE];
-    bool chunkOk = prefs.isKey(key.c_str());
-    if (chunkOk) {
-      const size_t bytesRead = prefs.getBytes(key.c_str(), dest, chunkBytes);
-      chunkOk = (bytesRead == chunkBytes);
-      if (!chunkOk) {
-        Serial.printf("[NVS] loadCanals: clau %s ha llegit %u bytes (esperava %u), es reinicia nomes aquest tros\n",
-                      key.c_str(), (unsigned)bytesRead, (unsigned)chunkBytes);
-      }
-    } else {
-      Serial.printf("[NVS] loadCanals: clau %s no existeix, es reinicia nomes aquest tros\n", key.c_str());
-    }
-    if (!chunkOk) {
-      memset(dest, 0, chunkBytes);
-    }
+// Trossos de 32 canals, no un blob únic: nvs_set_blob té un límit pràctic de
+// pocs KB per entrada i falla en silenci si es supera (vegeu ARDMX One).
+bool desaTrossos(const char *prefix, uint32_t &pendents, const void *dades, size_t midaCanal) {
+  if (!obreNvs3()) {
+    pendents = 0;
+    return false;
+  }
+  bool be = true;
+  const size_t mida = CHANNEL_CHUNK_SIZE * midaCanal;
+  for (int t = 0; t < CHANNEL_CHUNK_COUNT; t++) {
+    if (!(pendents & (1UL << t))) continue;
+    be = desaBlob(prefix + String(t), (const uint8_t *)dades + t * mida, mida) && be;
   }
   prefs.end();
-
-  for (int i = 0; i < CHANNEL_BUFFER_SIZE; i++) {
-    valorActual[i] = canalsData[i].valors[0];
-  }
+  pendents = 0;
+  return be;
 }
 
-void saveCanals() {
-  Serial.println(F("[NVS] saveCanals: començant..."));
-  prefs.begin("ardmxevo", false);
-  const size_t chunkBytes = CHANNEL_CHUNK_SIZE * sizeof(CanalData);
-  for (int chunk = 0; chunk < CHANNEL_CHUNK_COUNT; chunk++) {
-    if (!canalsChunkDirty[chunk]) continue;
-    const String key = "chv" + String(chunk);
-    const void *src = &canalsData[chunk * CHANNEL_CHUNK_SIZE];
-    const size_t written = prefs.putBytes(key.c_str(), src, chunkBytes);
-    if (written != chunkBytes) {
-      Serial.printf("[NVS] ERROR desant dades de canal (tros %d): escrits %u de %u bytes\n", chunk,
-                    (unsigned)written, (unsigned)chunkBytes);
-    }
-    canalsChunkDirty[chunk] = false;
-  }
-  prefs.end();
-  canalsDirty = false;
-  Serial.println(F("[NVS] saveCanals: fet"));
+constexpr uint32_t TOTS_ELS_TROSSOS = (1UL << CHANNEL_CHUNK_COUNT) - 1;
+
+bool saveValors() { return desaTrossos("val", valorsPendents, valorsCanal, sizeof(ValorsCanal)); }
+
+bool saveTransicions() {
+  return desaTrossos("tra", transicionsPendents, transicions, sizeof(transicions[0]));
 }
 
-// channelIndex0 (0-based): marca només el tros que conté aquest canal com a
-// pendent (vegeu canalsChunkDirty[]) — un simple canvi d'1 canal ja no força
-// reescriure els 16 trossos sencers.
-void markCanalsDirty(int channelIndex0) {
-  Serial.println(F("[NVS] markCanalsDirty"));
-  canalsChunkDirty[channelIndex0 / CHANNEL_CHUNK_SIZE] = true;
-  canalsDirty = true;
-  lastChangeMillis = millis();
-}
-
-// Només per a un reset de fàbrica (memset complet, cal reescriure-ho tot).
-void markAllCanalsDirty() {
-  for (int i = 0; i < CHANNEL_CHUNK_COUNT; i++) canalsChunkDirty[i] = true;
-  canalsDirty = true;
-}
-
-void loadNames() {
-  prefs.begin("ardmxevo", false);
-  // Validació per tros independent — mateix motiu que loadCanals().
-  const size_t chunkBytes = CHANNEL_CHUNK_SIZE * (MAX_CHANNEL_NAME_LENGTH + 1);
-  for (int chunk = 0; chunk < CHANNEL_CHUNK_COUNT; chunk++) {
-    const String key = "chn" + String(chunk);
-    char *dest = &channelNames[chunk * CHANNEL_CHUNK_SIZE][0];
-    bool chunkOk = prefs.isKey(key.c_str());
-    if (chunkOk) {
-      const size_t bytesRead = prefs.getBytes(key.c_str(), dest, chunkBytes);
-      chunkOk = (bytesRead == chunkBytes);
-    }
-    if (!chunkOk) {
-      memset(dest, 0, chunkBytes);
-    }
+bool saveNames() {
+  uint32_t pendents = 0;
+  for (int t = 0; t < CHANNEL_CHUNK_COUNT; t++) {
+    if (namesChunkDirty[t]) pendents |= 1UL << t;
+    namesChunkDirty[t] = false;
   }
-
-  pessebeName = prefs.isKey("pessebe") ? prefs.getString("pessebe", "") : "";
-  descripcio = prefs.isKey("descripcio") ? prefs.getString("descripcio", "") : "";
-
-  prefs.end();
-}
-
-void saveNames() {
-  prefs.begin("ardmxevo", false);
-  const size_t chunkBytes = CHANNEL_CHUNK_SIZE * (MAX_CHANNEL_NAME_LENGTH + 1);
-  for (int chunk = 0; chunk < CHANNEL_CHUNK_COUNT; chunk++) {
-    if (!namesChunkDirty[chunk]) continue;
-    const String key = "chn" + String(chunk);
-    const char *src = &channelNames[chunk * CHANNEL_CHUNK_SIZE][0];
-    if (prefs.putBytes(key.c_str(), src, chunkBytes) != chunkBytes) {
-      Serial.printf("ERROR desant noms de canal (tros %d)\n", chunk);
-    }
-    namesChunkDirty[chunk] = false;
-  }
-  if (prefs.putString("pessebe", pessebeName) == 0 && pessebeName.length() > 0) {
-    Serial.println(F("ERROR desant el nom del pessebre"));
-  }
-  if (prefs.putString("descripcio", descripcio) == 0 && descripcio.length() > 0) {
-    Serial.println(F("ERROR desant la descripció"));
-  }
-  prefs.end();
   namesDirty = false;
+  bool be = desaTrossos("chn", pendents, channelNames, sizeof(channelNames[0]));
+  if (!obreNvs3()) return false;
+  if (prefs.putString("pessebe", pessebeName) == 0 && pessebeName.length() > 0) be = false;
+  if (prefs.putString("descripcio", descripcio) == 0 && descripcio.length() > 0) be = false;
+  prefs.end();
+  if (!be) Serial.println(F("[NVS] ERROR desant els noms"));
+  return be;
 }
 
 // channelIndex0 (0-based, -1 = pessebeName/descripcio, que no viuen en cap
-// tros i saveNames() sempre reescriu igualment): mateix mecanisme que
-// markCanalsDirty().
+// tros i saveNames() sempre reescriu igualment).
 void markNamesDirty(int channelIndex0) {
   if (channelIndex0 >= 0) namesChunkDirty[channelIndex0 / CHANNEL_CHUNK_SIZE] = true;
   namesDirty = true;
   lastChangeMillis = millis();
 }
 
-void markAllNamesDirty() {
-  for (int i = 0; i < CHANNEL_CHUNK_COUNT; i++) namesChunkDirty[i] = true;
-  namesDirty = true;
+bool saveNomsEscena() {
+  nomsEscenaDirty = false;
+  if (!obreNvs3()) return false;
+  const bool be = desaBlob("escenes", nomsEscena, sizeof(nomsEscena));
+  prefs.end();
+  return be;
 }
 
-// Un sol blob (10 events, pocs bytes cadascun) — molt per sota del límit
-// pràctic de nvs_set_blob, no cal fer chunking com amb canalsData/noms.
-void loadEvents() {
-  prefs.begin("ardmxevo", false);
-  if (prefs.isKey("events")) {
-    const size_t bytesRead = prefs.getBytes("events", events, sizeof(events));
-    if (bytesRead != sizeof(events)) {
-      Serial.println(F("ERROR llegint events — es descarten."));
-      memset(events, 0, sizeof(events));
-    }
-  } else {
-    memset(events, 0, sizeof(events));
-  }
-  prefs.end();
-}
-
-void saveEvents() {
-  prefs.begin("ardmxevo", false);
-  if (prefs.putBytes("events", events, sizeof(events)) != sizeof(events)) {
-    Serial.println(F("ERROR desant events a NVS"));
-  }
-  prefs.end();
+bool saveEvents() {
   eventsDirty = false;
+  if (!obreNvs3()) return false;
+  const bool be = desaBlob("events", events, sizeof(events));
+  prefs.end();
+  return be;
 }
 
 void markEventsDirty() {
@@ -900,83 +984,195 @@ void markEventsDirty() {
   lastChangeMillis = millis();
 }
 
-// ---------------------------------------------------------------------------
-// Xarxa de dispositius (v3): dades
-//
-// Dispositiu: aparell de la xarxa DMX (número, adreça, canals, model, nom).
-// Element:    allò que volem que faci una cosa (una tira, un focus, un llum).
-// Atribut:    característica d'un element: I intensitat, R vermell, G verd,
-//             B blau, W blanc, E estroboscopi, X no determinat.
-//
-// La relació es guarda des del canal: per a cada canal DMX, quin atribut de
-// quin element de quin dispositiu governa. Els valors de les escenes i les
-// transicions continuen a canalsData[], i el nom d'un element és el nom del
-// seu primer canal: el motor del cicle i les pantalles v2 no canvien.
-// ---------------------------------------------------------------------------
-constexpr int MAX_DISPOSITIUS = 32;
-constexpr int MAX_NOM_DISPOSITIU = 24;
-constexpr int MAX_MODEL = 32;
-
-struct Dispositiu {
-  uint16_t adreca;  // 1-510; 0 = lloc lliure
-  uint16_t canals;
-  char model[MAX_MODEL + 1];  // codi del catàleg
-  char nom[MAX_NOM_DISPOSITIU + 1];
-};
-struct GovernCanal {
-  uint8_t dispositiu;  // 1-32; 0 = el canal no és de cap element
-  uint8_t element;     // 1-255, dins del dispositiu
-  char atribut;
-};
-Dispositiu dispositius[MAX_DISPOSITIUS];
-GovernCanal govern[CHANNEL_BUFFER_SIZE];
-uint32_t dispositiusPendents = 0;  // un bit per dispositiu
-uint32_t governPendent = 0;        // un bit per tros de 32 canals
-
-void loadXarxa() {
-  memset(dispositius, 0, sizeof(dispositius));
-  memset(govern, 0, sizeof(govern));
-  prefs.begin("ardmxevo", false);
-  for (int d = 0; d < MAX_DISPOSITIUS; d++) {
-    const String key = "dis" + String(d);
-    if (!prefs.isKey(key.c_str())) continue;
-    if (prefs.getBytes(key.c_str(), &dispositius[d], sizeof(Dispositiu)) != sizeof(Dispositiu)) {
-      memset(&dispositius[d], 0, sizeof(Dispositiu));
-    }
+bool saveXarxa() {
+  bool be = desaTrossos("gov", governPendent, govern, sizeof(GovernCanal));
+  if (!obreNvs3()) {
+    dispositiusPendents = 0;
+    return false;
   }
-  constexpr size_t mida = CHANNEL_CHUNK_SIZE * sizeof(GovernCanal);
-  for (int t = 0; t < CHANNEL_CHUNK_COUNT; t++) {
-    const String key = "gov" + String(t);
-    if (!prefs.isKey(key.c_str())) continue;
-    if (prefs.getBytes(key.c_str(), &govern[t * CHANNEL_CHUNK_SIZE], mida) != mida) {
-      memset(&govern[t * CHANNEL_CHUNK_SIZE], 0, mida);
-    }
-  }
-  prefs.end();
-}
-
-void saveXarxa() {
-  prefs.begin("ardmxevo", false);
   for (int d = 0; d < MAX_DISPOSITIUS; d++) {
     if (!(dispositiusPendents & (1UL << d))) continue;
-    const String key = "dis" + String(d);
+    const String clau = "dis" + String(d);
     if (dispositius[d].adreca == 0) {
-      if (prefs.isKey(key.c_str())) prefs.remove(key.c_str());
-    } else if (prefs.putBytes(key.c_str(), &dispositius[d], sizeof(Dispositiu)) != sizeof(Dispositiu)) {
-      Serial.printf("[NVS] ERROR desant el dispositiu %d\n", d + 1);
-    }
-  }
-  constexpr size_t mida = CHANNEL_CHUNK_SIZE * sizeof(GovernCanal);
-  for (int t = 0; t < CHANNEL_CHUNK_COUNT; t++) {
-    if (!(governPendent & (1UL << t))) continue;
-    const String key = "gov" + String(t);
-    if (prefs.putBytes(key.c_str(), &govern[t * CHANNEL_CHUNK_SIZE], mida) != mida) {
-      Serial.printf("[NVS] ERROR desant el govern dels canals (tros %d)\n", t);
+      if (prefs.isKey(clau.c_str())) prefs.remove(clau.c_str());
+    } else {
+      be = desaBlob(clau, &dispositius[d], sizeof(Dispositiu)) && be;
     }
   }
   prefs.end();
   dispositiusPendents = 0;
-  governPendent = 0;
+  return be;
+}
+
+bool saveTot() {
+  valorsPendents = transicionsPendents = governPendent = TOTS_ELS_TROSSOS;
+  dispositiusPendents = 0xFFFFFFFFUL;
+  for (int t = 0; t < CHANNEL_CHUNK_COUNT; t++) namesChunkDirty[t] = true;
+  bool be = saveParams();
+  be = saveValors() && be;
+  be = saveTransicions() && be;
+  be = saveNames() && be;
+  be = saveNomsEscena() && be;
+  be = saveEvents() && be;
+  be = saveXarxa() && be;
+  return be;
+}
+
+// Noms, events, dispositius i elements tenen el mateix format i les mateixes
+// claus a totes dues zones. Cal tenir prefs oberta a la que toqui. Un tros
+// absent o amb una mida que no és la seva queda buit, sense afectar els altres.
+void llegeixDadesComunes() {
+  memset(channelNames, 0, sizeof(channelNames));
+  memset(govern, 0, sizeof(govern));
+  memset(dispositius, 0, sizeof(dispositius));
+  memset(events, 0, sizeof(events));
+  for (int t = 0; t < CHANNEL_CHUNK_COUNT; t++) {
+    const int i = t * CHANNEL_CHUNK_SIZE;
+    llegeixBlob("chn" + String(t), channelNames[i], CHANNEL_CHUNK_SIZE * sizeof(channelNames[0]));
+    llegeixBlob("gov" + String(t), &govern[i], CHANNEL_CHUNK_SIZE * sizeof(GovernCanal));
+  }
+  for (int d = 0; d < MAX_DISPOSITIUS; d++) {
+    llegeixBlob("dis" + String(d), &dispositius[d], sizeof(Dispositiu));
+  }
+  llegeixBlob("events", events, sizeof(events));
+  pessebeName = prefs.isKey("pessebe") ? prefs.getString("pessebe", "") : "";
+  descripcio = prefs.isKey("descripcio") ? prefs.getString("descripcio", "") : "";
+}
+
+void llegeixNvs3() {
+  llegeixDadesComunes();
+  memset(nomsEscena, 0, sizeof(nomsEscena));
+  llegeixBlob("escenes", nomsEscena, sizeof(nomsEscena));
+  for (int i = 0; i < CHANNEL_BUFFER_SIZE; i++) posaCanalPerDefecte(i);
+  for (int t = 0; t < CHANNEL_CHUNK_COUNT; t++) {
+    const int i = t * CHANNEL_CHUNK_SIZE;
+    if (!llegeixBlob("val" + String(t), &valorsCanal[i], CHANNEL_CHUNK_SIZE * sizeof(ValorsCanal))) {
+      Serial.printf("[NVS] el tros val%d no es pot llegir: queda buit\n", t);
+    }
+    if (!llegeixBlob("tra" + String(t), transicions[i], CHANNEL_CHUNK_SIZE * sizeof(transicions[0]))) {
+      Serial.printf("[NVS] el tros tra%d no es pot llegir: transicions lineals\n", t);
+    }
+  }
+}
+
+// Format de les dades de la v2.2 i de les primeres v3.0. No s'ha de canviar.
+struct ParametresV2 {
+  int32_t EscenaActiva;
+  int32_t NumeroEscenes;
+  int32_t NumeroMusica;
+  int32_t NivellVolum;
+  int32_t EstatSelector;
+  uint32_t tempsPeriodes[FASES_V2];  // microsegons
+  int32_t NumeroCanals;
+};
+struct CanalV2 {
+  uint8_t valors[ESCENES_V2];
+  struct {
+    uint8_t tipus;
+    uint8_t saltPercent;
+  } transicions[ESCENES_V2];
+};
+
+// Passa les dades antigues a la memòria RAM amb el format nou. Si no n'hi ha
+// cap (placa nova), queda tot amb els valors de fàbrica.
+void converteixDadesAntigues() {
+  Serial.println(F("[NVS] es converteixen les dades de la zona antiga"));
+  parametresPerDefecte();
+  memset(nomsEscena, 0, sizeof(nomsEscena));
+  for (int i = 0; i < CHANNEL_BUFFER_SIZE; i++) posaCanalPerDefecte(i);
+
+  const bool hiHaDades = prefs.begin("ardmxevo", true);  // només lectura
+  if (hiHaDades) {
+    ParametresV2 p;
+    if (llegeixBlob("params", &p, sizeof(p)) && p.NumeroEscenes >= 1 && p.NumeroEscenes <= ESCENES_V2) {
+      Parametres.EscenaActiva = p.EscenaActiva;
+      Parametres.NumeroEscenes = p.NumeroEscenes;
+      Parametres.NumeroMusica = p.NumeroMusica;
+      Parametres.NivellVolum = p.NivellVolum;
+      Parametres.EstatSelector = p.EstatSelector;
+      Parametres.NumeroCanals = constrain(p.NumeroCanals, 1, MAX_CANALS);
+      for (int f = 0; f < FASES_V2; f++) {
+        Parametres.durades[f] = max(1, (int)((p.tempsPeriodes[f] + 50000ULL) / 100000ULL));
+      }
+    }
+    CanalV2 tros[CHANNEL_CHUNK_SIZE];
+    for (int t = 0; t < CHANNEL_CHUNK_COUNT; t++) {
+      if (!llegeixBlob("chv" + String(t), tros, sizeof(tros))) continue;
+      for (int k = 0; k < CHANNEL_CHUNK_SIZE; k++) {
+        const int i = t * CHANNEL_CHUNK_SIZE + k;
+        for (int s = 0; s < ESCENES_V2; s++) {
+          valorsCanal[i].color[s] = tros[k].valors[s];
+          const uint8_t tipus = tros[k].transicions[s].tipus;
+          const uint8_t salt = min((int)tros[k].transicions[s].saltPercent, 100);
+          Transicio &tr = transicions[i][s];
+          if (tipus == SALT) {
+            tr.tipus = SALT;
+            tr.inici = tr.fi = salt;
+          } else if (tipus <= EASE_OUT) {
+            tr.tipus = tipus;
+          }
+        }
+      }
+    }
+    llegeixDadesComunes();
+    prefs.end();
+  } else {
+    memset(channelNames, 0, sizeof(channelNames));
+    memset(govern, 0, sizeof(govern));
+    memset(dispositius, 0, sizeof(dispositius));
+    memset(events, 0, sizeof(events));
+    pessebeName = "";
+    descripcio = "";
+  }
+
+  // Els elements que ja hi havia: una sola transició, la del primer canal, i
+  // intensitat virtual als que tenen R, G i B sense I.
+  for (int i = 0; i < CHANNEL_BUFFER_SIZE; i++) {
+    const GovernCanal &g = govern[i];
+    CanalsElement el;
+    if (g.dispositiu < 1 || g.dispositiu > MAX_DISPOSITIUS ||
+        !llegeixElement(g.dispositiu, g.element, el) || el.canals[0] != i) {
+      continue;
+    }
+    for (int k = 1; k < el.quants; k++) {
+      memcpy(transicions[el.canals[k]], transicions[i], sizeof(transicions[0]));
+    }
+    if (!el.virt) continue;
+    for (int s = 0; s < MAX_ESCENES; s++) {
+      uint8_t finals[MAX_ATRIBUTS];
+      for (int k = 0; k < el.quants; k++) {
+        finals[k] = valorFinal(el.canals[k], s);
+        // Blanc, per si l'escena és negra i no hi ha cap color per conservar.
+        if (esDeColor(el.atributs[k])) valorsCanal[el.canals[k]].color[s] = el.atributs[k] == 'W' ? 0 : 255;
+      }
+      separaColor(el, finals, s);
+    }
+  }
+}
+
+void carregaDades() {
+  nvs3Operativa = nvs_flash_init_partition(PARTICIO_V3) == ESP_OK;
+  if (obreNvs3()) {
+    const bool bona = prefs.getUChar("conversio", 0) == 1 &&
+                      llegeixBlob("params", &Parametres, sizeof(Parametres)) && parametresBons();
+    if (bona) llegeixNvs3();
+    prefs.end();
+    if (bona) return;
+  }
+
+  // Zona nova, conversió a mitges o dades malmeses: es torna a convertir.
+  converteixDadesAntigues();
+  for (int intent = 0; intent < 2; intent++) {
+    if (!reiniciaNvs3() || !saveTot() || !obreNvs3()) continue;
+    const bool marcada = prefs.putUChar("conversio", 1) == 1;
+    prefs.end();
+    if (marcada) {
+      Serial.println(F("[NVS] conversió feta"));
+      return;
+    }
+  }
+  nvs3Operativa = false;
+  Serial.println(F("[NVS] ERROR: la zona nvs3 no funciona. Els canvis no es desaran."));
 }
 
 void loadBtName() {
@@ -1130,12 +1326,35 @@ void GestioDFPlayer() {
   miReproductor->iniciarReintent(dfSerial);
 }
 
-bool verificarSequenciaTemps(int m) {
-  if (V[21] <= 0) return false;
-  for (int x = 1; x < NumeroEscenes * 2; x++) {
-    if (V[x + 21] <= V[x + 20]) return false;
+uint64_t duradaFaseUs(int fase) { return Parametres.durades[fase] * 100000ULL; }
+
+// Durada del cicle, en dècimes de segon, amb les primeres `escenes` escenes.
+uint32_t duradaCicleDs(int escenes) {
+  uint32_t total = 0;
+  for (int f = 0; f < escenes * 2; f++) total += Parametres.durades[f];
+  return total;
+}
+
+// Un canvi que fa passar el cicle de 70 minuts no es deixa fer; escurçar-ne un
+// que ja en passava (convertit de la v2.2), sí.
+bool cicleMassaLlarg(uint32_t nouDs) {
+  return nouDs > MAX_CICLE_DS && nouDs > duradaCicleDs(NumeroEscenes);
+}
+
+// L'app v2 no està preparada per a més de 4 escenes (el seu editor de
+// transicions en buscaria una que no té): V18 no passa mai de 4. El nombre
+// real el dona V84.
+int escenesPerAppV2() { return min(NumeroEscenes, ESCENES_V2); }
+
+// V15 i V21-V28: les pantalles v2 veuen les 8 primeres fases. Mai més de 8:
+// V[29] en endavant té altres usos (V35 és l'ordre de canvi d'escena).
+void mostraTemps() {
+  V[15] = duradaCicleDs(NumeroEscenes) / 10.0f;
+  uint32_t acumulat = 0;
+  for (int f = 0; f < FASES_V2; f++) {
+    acumulat += Parametres.durades[f];
+    V[21 + f] = tempsMostrat[f] = acumulat / 10.0f;
   }
-  return true;
 }
 
 // ---------------------------------------------------------------------------
@@ -1146,15 +1365,25 @@ bool verificarSequenciaTemps(int m) {
 // que dura eventFinsS-moment segons abans de revertir-se.
 // ---------------------------------------------------------------------------
 
-// Recalcula immediatament valorActual[i] segons l'escena/transició normal
-// — cridat just després d'alliberar canalForcatPerEvent[i], perquè el canal
-// no es quedi "penjat" amb el valor forçat fins al proper tick/canvi d'escena.
+// Progrés de la transició actual segons el temps real transcorregut, no
+// comptant passos: així el retard de loop() no s'acumula. En pausa,
+// tempsActualEstat està congelat i el progrés també.
+uint32_t progresTransicio() {
+  const uint64_t durada = duradaFaseUs(EstatActual);
+  if (tempsActualEstat >= durada) return PROGRES_COMPLET;
+  return (uint32_t)(tempsActualEstat * PROGRES_COMPLET / durada);
+}
+
+// Recalcula immediatament valorActual[i] segons el que toca ara — p.ex. just
+// després d'alliberar canalForcatPerEvent[i], perquè el canal no es quedi
+// "penjat" amb el valor forçat fins al proper canvi d'escena.
 void recalcularCanalNormal(int i) {
-  if (EstatActual % 2 == 0 || numeroPuntsTransicio == 0) {
+  if (!cicleEnMarxa()) {
+    actualizarCanalFix(i, estatMostrat);
+  } else if (EstatActual % 2 == 0 || NumeroEscenes == 1) {
     actualizarCanalFix(i, EstatActual);
   } else {
-    const uint16_t t_pct = (uint16_t)(((uint32_t)contadorPuntTransicio * 1000UL) / numeroPuntsTransicio);
-    actualizarCanalTransicio(i, EstatActual, t_pct);
+    actualizarCanalTransicio(i, EstatActual, progresTransicio());
   }
 }
 
@@ -1295,15 +1524,14 @@ void resetEvents() {
 
 void NouCicle() {
   text1 = " ";
-  for (int i = 0; i < NumeroEscenes * 2; i++) {
-    if (!verificarSequenciaTemps(i)) {
+  for (int f = 0; f < NumeroEscenes * 2; f++) {
+    if (Parametres.durades[f] < 1) {
       text1 = "Error seqüencia";
       Serial.println(F("Error sequencia temporal"));
       return;
     }
   }
 
-  EstatAntic = EstatActual;
   EstatActual = 0;
 
   Serial.print(F("Inici Nou Cicle. Estat inicial = "));
@@ -1321,9 +1549,8 @@ void NouCicle() {
     actualizarCanalFix(i, EstatActual);
   }
 
-  referenciaTempsCicle = referenciaTempsEstat = referenciaTempsTransicio = micros();
-  tempsActualCicle = tempsActualEstat = tempsActualTransicio = 0;
-  contadorPuntTransicio = 0;
+  iniciCicle = iniciFase = esp_timer_get_time();
+  tempsActualCicle = tempsActualEstat = 0;
 
   V[10] = EstatActual + 1;
 }
@@ -1338,8 +1565,7 @@ void PararReproduccio() {
   cicloEnCurso = false;
 
   EstatActual = 0;
-  EstatAntic = 0;
-  contadorPuntTransicio = 0;
+  estatMostrat = 0;
   resetEvents();
 
   // detener() ha d'anar DESPRÉS de resetEvents(), no abans: si un event
@@ -1358,21 +1584,16 @@ void PararReproduccio() {
     actualizarCanalFix(i, EstatActual);
   }
 
-  tempsActualEstat = tempsActualCicle = tempsActualTransicio = 0;
-  referenciaTempsEstat = referenciaTempsCicle = referenciaTempsTransicio = micros();
+  tempsActualEstat = tempsActualCicle = 0;
+  iniciFase = iniciCicle = esp_timer_get_time();
 
   Serial.println(F("Parada reproducció"));
 }
 
-void cridaTransicio() {
-  const uint16_t t_pct = (uint16_t)(((uint32_t)contadorPuntTransicio * 1000UL) / numeroPuntsTransicio);
-  for (int i = 0; i < numeroCanals; i++) {
-    actualizarCanalTransicio(i, EstatActual, t_pct);
-  }
-}
-
-void CanviEstat() {
-  if (EstatActual == num_periodes - 1) {
+// Passa a la fase següent. false si el cicle s'ha acabat (i n'ha començat un
+// altre o s'ha aturat).
+bool CanviEstat() {
+  if (EstatActual >= NumeroEscenes * 2 - 1) {
     if (EstatSelector == 1 || EstatSelector == 7) {
       NouCicle();
     } else if (EstatSelector == 2) {
@@ -1380,46 +1601,43 @@ void CanviEstat() {
       triggerAnterior = digitalRead(TRIGGER_PIN);
       Serial.println(F("Cicle complet finalitzat. Esperant nou flanc de trigger."));
     }
-    return;
+    return false;
   }
 
-  EstatAntic = EstatActual;
+  // Des del final teòric de la fase, no des d'ara: el retard d'una volta de
+  // loop() no es passa a la fase següent.
+  iniciFase += duradaFaseUs(EstatActual);
   EstatActual++;
-
-  referenciaTempsEstat = referenciaTempsTransicio = micros();
-  tempsActualEstat = tempsActualTransicio = 0;
-  contadorPuntTransicio = 0;
-
   V[10] = EstatActual + 1;
-
-  if (EstatActual % 2 == 0) {
-    for (int i = 0; i < numeroCanals; i++) {
-      actualizarCanalFix(i, EstatActual);
-    }
-  } else {
-    numeroPuntsTransicio = Temps[EstatActual] / tempsCiclesTransicio;
-  }
+  return true;
 }
 
 void AvancarCicleSiCal() {
-  tempsActualEstat = micros() - referenciaTempsEstat;
-  tempsActualCicle = micros() - referenciaTempsCicle;
-  tempsActualTransicio = micros() - referenciaTempsTransicio;
-  V[14] = tempsActualCicle / 1000000;
+  const uint64_t ara = esp_timer_get_time();
+  tempsActualEstat = ara - iniciFase;
+  tempsActualCicle = ara - iniciCicle;
+  V[14] = (uint32_t)(tempsActualCicle / 1000000ULL);
 
-  for (int i = 0; i < 8; i++) {
-    if (tempsActualEstat >= Temps[i] && EstatActual == i) {
-      CanviEstat();
+  // while i no if: una volta de loop() pot durar més que una fase de 0,1 s.
+  bool canviada = false;
+  while (tempsActualEstat >= duradaFaseUs(EstatActual)) {
+    if (!CanviEstat()) {
+      canviada = false;
+      break;
     }
+    canviada = true;
+    tempsActualEstat = ara - iniciFase;
   }
 
-  if (EstatActual % 2 == 1 && tempsActualTransicio >= tempsCiclesTransicio && NumeroEscenes != 1) {
-    tempsActualTransicio = 0;
-    referenciaTempsTransicio = micros();
-    contadorPuntTransicio++;
-    if (contadorPuntTransicio <= numeroPuntsTransicio) {
-      cridaTransicio();
+  if (EstatActual % 2 == 0) {
+    if (canviada) {
+      for (int i = 0; i < numeroCanals; i++) actualizarCanalFix(i, EstatActual);
     }
+  } else if (NumeroEscenes != 1 &&
+             (canviada || ara - ultimCalculTransicio >= INTERVAL_TRANSICIO_US)) {
+    ultimCalculTransicio = ara;
+    const uint32_t progres = progresTransicio();
+    for (int i = 0; i < numeroCanals; i++) actualizarCanalTransicio(i, EstatActual, progres);
   }
 
   GestioEvents();
@@ -1429,7 +1647,7 @@ void PausarReproduccio() {
   text1 = ">> Pausa <<";
   EstatPlay = "Pausa";
   miReproductor->pausar();
-  pausaCicleInici = micros();
+  pausaCicleInici = esp_timer_get_time();
 }
 
 void ContinuarReproduccio() {
@@ -1437,10 +1655,9 @@ void ContinuarReproduccio() {
   EstatPlay = "Play";
   miReproductor->reanudar();
 
-  const uint32_t pausaDuracio = micros() - pausaCicleInici;
-  referenciaTempsEstat += pausaDuracio;
-  referenciaTempsCicle += pausaDuracio;
-  referenciaTempsTransicio += pausaDuracio;
+  const uint64_t pausaDuracio = esp_timer_get_time() - pausaCicleInici;
+  iniciFase += pausaDuracio;
+  iniciCicle += pausaDuracio;
 }
 
 void IniciarReproduccio() {
@@ -1464,36 +1681,33 @@ void GestioCicles() {
   if (V[12] == 1 && EstatPlay == "Play") Reproduint();
 }
 
+// Canvis de temps des de l'app v2 (V21-V28, segons acumulats). Moure un punt
+// desplaça els posteriors: només canvia la durada d'aquella fase.
 void GravacioIntervals() {
-  for (int i = 0; i < NumeroEscenes * 2; i++) {
-    if (V[i + 21] != TempsAcumulat[i]) {
-      // ajustarSequenciaPosteriors: desplaça els punts posteriors la
-      // mateixa diferència, per conservar la seva durada relativa.
-      const long diferencia = (long)V[i + 21] - (long)TempsAcumulat[i];
-      for (int j = i + 1; j < NumeroEscenes * 2; j++) V[j + 21] += diferencia;
+  const int fases = min(NumeroEscenes * 2, FASES_V2);
+  for (int i = 0; i < fases; i++) {
+    if (V[i + 21] == tempsMostrat[i]) continue;
 
-      if (verificarSequenciaTemps(i)) {
-        for (int j = 0; j < NumeroEscenes * 2; j++) {
-          TempsAcumulat[j] = V[j + 21];
-          if (j == 0) {
-            Parametres.tempsPeriodes[j] = Temps[j] = (uint32_t)TempsAcumulat[j] * 1000000UL;
-          } else {
-            Parametres.tempsPeriodes[j] = Temps[j] =
-                (uint32_t)(TempsAcumulat[j] - TempsAcumulat[j - 1]) * 1000000UL;
-          }
-        }
+    bool bona = NumeroEscenes <= ESCENES_V2;  // amb més, l'app v2 no pot canviar temps
+    const float diferencia = V[i + 21] - tempsMostrat[i];
+    for (int j = i + 1; j < fases; j++) V[j + 21] += diferencia;
 
-        text1 = " ";
-        tiempoTotalCiclo = 0;
-        for (int k = 0; k < NumeroEscenes * 2; k++) tiempoTotalCiclo += Temps[k];
-        V[15] = tiempoTotalCiclo / 1000000;
-
-        markParamsDirty();
-      } else {
-        V[i + 21] = TempsAcumulat[i];
-        text1 = "Error seqüencia";
-      }
+    int32_t noves[FASES_V2];
+    int32_t anterior = 0;
+    for (int j = 0; j < fases && bona; j++) {
+      const int32_t acumulat = lroundf(V[j + 21] * 10);
+      noves[j] = acumulat - anterior;
+      anterior = acumulat;
+      if (noves[j] < 1 || noves[j] > 65535) bona = false;
     }
+    if (bona && cicleMassaLlarg(anterior)) bona = false;
+
+    if (bona) {
+      for (int j = 0; j < fases; j++) Parametres.durades[j] = noves[j];
+      markParamsDirty();
+    }
+    text1 = bona ? " " : "Error seqüencia";
+    mostraTemps();
   }
 }
 
@@ -1502,31 +1716,23 @@ void Cicle() {
   GestioCicles();
 }
 
-void actualitzarEstatEscenes() {
-  V[18] = NumeroEscenes = Parametres.NumeroEscenes;
-  num_periodes = NumeroEscenes * 2;
-  EscenaActiva = Parametres.EscenaActiva;
-}
-
-// Inicialitza tots els canals des de la NVS ja carregada a canalsData[] i
-// aplica l'escena actual (0 = primera escena).
+// Inicialitza tots els canals a la primera escena.
 void inicializarCanals() {
   apagarTotsElsCanals();
-  for (int i = 0; i < numeroCanals; i++) {
-    actualizarCanalFix(i, 0);
-  }
+  aplicarSelector(0);
 }
 
 void aplicarSelector(int estat) {
+  estatMostrat = estat;
   for (int i = 0; i < numeroCanals; i++) {
     actualizarCanalFix(i, estat);
   }
 }
 
 void RecuperarValorsCanals() {
-  V[1] = canalsData[Canal_1 - 1].valors[EscenaActiva - 1];
-  V[2] = canalsData[Canal_2 - 1].valors[EscenaActiva - 1];
-  V[3] = canalsData[Canal_3 - 1].valors[EscenaActiva - 1];
+  V[1] = valorFinal(Canal_1 - 1, EscenaActiva - 1);
+  V[2] = valorFinal(Canal_2 - 1, EscenaActiva - 1);
+  V[3] = valorFinal(Canal_3 - 1, EscenaActiva - 1);
 
   enviarCanalEscena(Canal_1 - 1, EscenaActiva - 1);
   enviarCanalEscena(Canal_2 - 1, EscenaActiva - 1);
@@ -1542,8 +1748,8 @@ void InicialitzarPrograma() {
   V[40] = numeroCanals;
   V[39] = MAX_CANALS;
 
-  V[18] = NumeroEscenes = Parametres.NumeroEscenes;
-  actualitzarEstatEscenes();
+  NumeroEscenes = Parametres.NumeroEscenes;
+  V[18] = escenesPerAppV2();
 
   V[16] = Parametres.NivellVolum;
   NivellVolum = Parametres.NivellVolum;
@@ -1552,16 +1758,7 @@ void InicialitzarPrograma() {
   V[0] = Parametres.NumeroMusica;
   MusicaMP3 = Parametres.NumeroMusica;
 
-  for (int i = 0; i < 8; i++) Temps[i] = Parametres.tempsPeriodes[i];
-
-  tiempoTotalCiclo = 0;
-  for (int i = 0; i < NumeroEscenes * 2; i++) tiempoTotalCiclo += Temps[i];
-  V[15] = tiempoTotalCiclo / 1000000;
-
-  V[21] = TempsAcumulat[0] = Temps[0] / 1000000;
-  for (int i = 1; i < 8; i++) {
-    V[i + 21] = TempsAcumulat[i] = TempsAcumulat[i - 1] + Temps[i] / 1000000;
-  }
+  mostraTemps();
 
   inicializarCanals();
 
@@ -1578,6 +1775,47 @@ void InicialitzarPrograma() {
   V[42] = 0;
 }
 
+// Posa en marxa el mode de V11.
+void aplicaMode() {
+  switch (EstatSelector) {
+    case 1:
+      NouCicle();
+      break;
+    case 2:
+    case 3:
+      aplicarSelector(0);
+      break;
+    case 4:
+      aplicarSelector(2);
+      break;
+    case 5:
+      aplicarSelector(4);
+      break;
+    case 6:
+      aplicarSelector(6);
+      break;
+    case 7:
+      RecuperarValorsCanals();
+      break;
+    default:
+      break;
+  }
+}
+
+// Canvia el nombre d'escenes actives sense tocar ni les durades ni les dades
+// de cap escena. false si el cicle passaria de 70 minuts.
+bool canviaNombreEscenes(int nombre) {
+  if (nombre == NumeroEscenes) return true;
+  if (cicleMassaLlarg(duradaCicleDs(nombre))) return false;
+  PararReproduccio();
+  Parametres.EscenaActiva = 1;
+  Parametres.NumeroEscenes = nombre;
+  markParamsDirty();
+  InicialitzarPrograma();
+  aplicaMode();
+  return true;
+}
+
 void Escenes() {
   // Es desa primer qualsevol edicio pendent dels 3 sliders visibles (V[1..3]
   // diferent del valor ja desat per a l'escena activa) — ABANS de mirar si
@@ -1590,20 +1828,20 @@ void Escenes() {
   // aquestes branques ja criden RecuperarValorsCanals(), que sobreescriu
   // V[1..3] amb el valor antic — l'edicio es perdia en silenci sense
   // arribar-se mai a desar. Confirmat en maquinari real.
-  if (V[1] != canalsData[Canal_1 - 1].valors[EscenaActiva - 1]) {
+  if (V[1] != valorFinal(Canal_1 - 1, EscenaActiva - 1)) {
     guardarEnviarValor(Canal_1 - 1, EscenaActiva - 1, (int)V[1]);
   }
-  if (V[2] != canalsData[Canal_2 - 1].valors[EscenaActiva - 1]) {
+  if (V[2] != valorFinal(Canal_2 - 1, EscenaActiva - 1)) {
     guardarEnviarValor(Canal_2 - 1, EscenaActiva - 1, (int)V[2]);
   }
-  if (V[3] != canalsData[Canal_3 - 1].valors[EscenaActiva - 1]) {
+  if (V[3] != valorFinal(Canal_3 - 1, EscenaActiva - 1)) {
     guardarEnviarValor(Canal_3 - 1, EscenaActiva - 1, (int)V[3]);
   }
 
   if (V[35] != 0) {
     V[9] = EscenaActiva + V[35];
     if (V[9] < 1) V[9] = 1;
-    // NumeroEscenes (no 4 fix): no es pot avançar més enllà de l'última
+    // No es pot avançar més enllà de l'última
     // escena activa configurada.
     if (V[9] > NumeroEscenes) V[9] = NumeroEscenes;
 
@@ -1646,39 +1884,28 @@ void AjustVolum() {
   }
 }
 
+// Deixa la v3 de fàbrica. La marca de conversió de nvs3 no es toca: si es
+// perdés, en tornar a engegar es convertirien les dades antigues i
+// reapareixeria la configuració esborrada. El mode (V11) es conserva, com a la
+// v2.2.
 void performFactoryReset() {
-  Parametres.EscenaActiva = 1;
-  Parametres.NumeroEscenes = 4;
-  Parametres.NumeroMusica = 0;
-  Parametres.NivellVolum = 20;
-  for (int i = 0; i < 8; i++) Parametres.tempsPeriodes[i] = 5000000UL;
-  Parametres.NumeroCanals = DEFAULT_NUMERO_CANALS;
-  saveParams();
+  const int32_t mode = Parametres.EstatSelector;
+  parametresPerDefecte();
+  Parametres.EstatSelector = mode;
+  memset(nomsEscena, 0, sizeof(nomsEscena));
 
-  // memset ja deixa cada canal a valors=0 i transicions=LINEAL/0% (el
-  // primer TipusTransicio de l'enum és LINEAL=0), no cal cap bucle a part.
-  memset(canalsData, 0, sizeof(canalsData));
   for (int i = 0; i < CHANNEL_BUFFER_SIZE; i++) {
+    posaCanalPerDefecte(i);
     valorActual[i] = 0;
   }
-  markAllCanalsDirty();
-  saveCanals();
-
   memset(channelNames, 0, sizeof(channelNames));
   pessebeName = "";
   descripcio = "";
-  markAllNamesDirty();
-  saveNames();
-
   memset(events, 0, sizeof(events));
-  markEventsDirty();
-  saveEvents();
-
   memset(dispositius, 0, sizeof(dispositius));
   memset(govern, 0, sizeof(govern));
-  dispositiusPendents = 0xFFFFFFFFUL;
-  governPendent = (1UL << CHANNEL_CHUNK_COUNT) - 1;
-  saveXarxa();
+
+  saveTot();
 
   Serial.println(F("Reset de fàbrica complet."));
 
@@ -1686,14 +1913,12 @@ void performFactoryReset() {
 }
 
 void ConfiguracioParametres() {
-  if (V[18] != NumeroEscenes) {
-    Parametres.EscenaActiva = 1;
-    for (int i = 0; i < 8; i++) Parametres.tempsPeriodes[i] = 5000000UL;
-    NumeroEscenes = Parametres.NumeroEscenes = (int)V[18];
-
-    actualitzarEstatEscenes();
-    markParamsDirty();
-    InicialitzarPrograma();
+  // Es compara amb el que V18 ensenya, no amb NumeroEscenes: amb 8 escenes,
+  // V18 val 4 i això no és cap ordre de passar a 4.
+  if (V[18] != escenesPerAppV2()) {
+    const int nombre = (int)V[18];
+    if (nombre >= 1 && nombre <= ESCENES_V2) canviaNombreEscenes(nombre);
+    V[18] = escenesPerAppV2();
   }
 
   if (V[0] != MusicaMP3) {
@@ -1841,9 +2066,18 @@ void handleDescriptionChange(const String &rawInput) {
   replyText(69, descripcio.c_str());
 }
 
-// V71: consulta o assignació de les 4 escenes I les 4 transicions PRÒPIES
-// d'UN canal explícit. V72 (transicions globals) ha desaparegut — cada
-// canal porta ara les seves pròpies, incloses aquí.
+// Salt% que veu l'app v2 d'una transició, i el tipus. Una finestra buida és un
+// salt, sigui quina sigui la corba desada.
+void transicioPerAppV2(const Transicio &tr, int &tipus, int &salt) {
+  const bool esSalt = tr.tipus == SALT || tr.inici == tr.fi;
+  tipus = esSalt ? SALT : tr.tipus;
+  salt = esSalt ? tr.fi : 0;
+}
+
+// V71 (app v2): consulta o assignació dels valors finals de les escenes 1-4 i
+// de les 4 primeres transicions d'UN canal. Les escenes 5-8 no es toquen, ni
+// l'inici i el final d'una transició si no se'n canvia la corba. La transició
+// s'aplica a tot l'element del canal.
 //   V71=N                                          -> consulta
 //   V71=N|v1|v2|v3|v4|t1|s1|t2|s2|t3|s3|t4|s4|nom  -> assigna
 // Resposta (en tots dos casos): "v1|v2|v3|v4|t1|s1|t2|s2|t3|s3|t4|s4|nom"
@@ -1854,6 +2088,7 @@ void handleChannelBulk(const String &rawInput) {
   // MAX_CANALS i no numeroCanals: amb un total que no és múltiple de 3, les
   // pantalles v2 poden editar 1 o 2 canals per sobre del total. Limitar-ho a
   // numeroCanals escriuria aquella edició a sobre de l'últim canal bo.
+  const int i0 = channel - 1;
 
   if (firstPipe != -1) {
     String rest = rawInput.substring(firstPipe + 1);
@@ -1870,21 +2105,24 @@ void handleChannelBulk(const String &rawInput) {
     }
     const String nom = sanitizeText(rest, MAX_CHANNEL_NAME_LENGTH);
 
-    CanalData &c = canalsData[channel - 1];
-    for (int i = 0; i < 4; i++) {
-      c.valors[i] = (uint8_t)constrain(fields[i], 0, 255);
+    for (int s = 0; s < ESCENES_V2; s++) {
+      const uint8_t valor = constrain(fields[s], 0, 255);
+      posaFinals(&i0, &valor, 1, s);
     }
-    for (int i = 0; i < 4; i++) {
-      c.transicions[i].tipus = (TipusTransicio)constrain(fields[4 + i * 2], 0, 3);
-      c.transicions[i].saltPercent = (uint8_t)constrain(fields[4 + i * 2 + 1], 0, 100);
+    for (int t = 0; t < ESCENES_V2; t++) {
+      const int tipus = constrain(fields[4 + t * 2], 0, 3);
+      const int salt = constrain(fields[4 + t * 2 + 1], 0, 100);
+      int tipusVell, saltVell;
+      transicioPerAppV2(transicions[i0][t], tipusVell, saltVell);
+      if (tipus == tipusVell && (tipus != SALT || salt == saltVell)) continue;
+      Transicio tr = TRANSICIO_DEFECTE;
+      tr.tipus = tipus;
+      if (tipus == SALT) tr.inici = tr.fi = salt;
+      posaTransicio(i0, t, tr);
     }
-    if (EscenaActiva >= 1 && EscenaActiva <= 4) {
-      valorActual[channel - 1] = c.valors[EscenaActiva - 1];
-    }
-    nom.toCharArray(channelNames[channel - 1], MAX_CHANNEL_NAME_LENGTH + 1);
-
-    markCanalsDirty(channel - 1);
-    markNamesDirty(channel - 1);
+    enviarCanalEscena(i0, EscenaActiva - 1);
+    nom.toCharArray(channelNames[i0], MAX_CHANNEL_NAME_LENGTH + 1);
+    markNamesDirty(i0);
 
     // Si el canal assignat és un dels 3 actualment seleccionats als
     // sliders (Canal_1/2/3), V[1-3] queda desactualitzat — i Escenes(), que
@@ -1895,25 +2133,26 @@ void handleChannelBulk(const String &rawInput) {
     RecuperarValorsCanals();
   }
 
-  const CanalData &c = canalsData[channel - 1];
-  String reply = String(c.valors[0]) + "|" + String(c.valors[1]) + "|" +
-                 String(c.valors[2]) + "|" + String(c.valors[3]);
-  for (int i = 0; i < 4; i++) {
-    reply += "|" + String((int)c.transicions[i].tipus) + "|" + String(c.transicions[i].saltPercent);
+  String reply = "";
+  for (int s = 0; s < ESCENES_V2; s++) reply += String((int)valorFinal(i0, s)) + "|";
+  for (int t = 0; t < ESCENES_V2; t++) {
+    int tipus, salt;
+    transicioPerAppV2(transicions[i0][t], tipus, salt);
+    reply += String(tipus) + "|" + String(salt) + "|";
   }
-  reply += "|" + String(channelNames[channel - 1]);
+  reply += channelNames[i0];
   replyText(71, reply.c_str());
 }
 
-// V79 (v3): assigna els valors de canals consecutius en una escena. Vegeu el
-// mapa de V[] a la capçalera. Tot o res: si alguna dada no és bona, no es
-// desa cap valor.
+// V79 (v3): assigna els valors FINALS de canals consecutius en una escena.
+// Vegeu el mapa de V[] a la capçalera. Tot o res: si alguna dada no és bona,
+// no es desa cap valor.
 constexpr int MAX_VALORS_V79 = 16;
 
 // Enter sense signe i sense res més; -1 si no ho és. String::toInt() tornaria
 // 0 per a un text buit o dolent, i aquí un 0 apagaria un llum.
-int llegirEnter(const String &text) {
-  if (text.length() == 0 || text.length() > 3) return -1;
+int llegirEnter(const String &text, int maxXifres = 3) {
+  if (text.length() == 0 || (int)text.length() > maxXifres) return -1;
   int n = 0;
   for (unsigned int i = 0; i < text.length(); i++) {
     const char c = text.charAt(i);
@@ -1923,78 +2162,6 @@ int llegirEnter(const String &text) {
   return n;
 }
 
-void handleChannelValues(const String &rawInput) {
-  int camps[2 + MAX_VALORS_V79];
-  int n = 0;
-  int inici = 0;
-  bool be = true;
-  while (be) {
-    const int p = rawInput.indexOf('|', inici);
-    const String camp = (p == -1) ? rawInput.substring(inici) : rawInput.substring(inici, p);
-    if (n >= 2 + MAX_VALORS_V79) {
-      be = false;
-      break;
-    }
-    camps[n] = llegirEnter(camp);
-    if (camps[n] < 0) be = false;
-    if (n >= 2 && camps[n] > 255) be = false;
-    n++;
-    if (p == -1) break;
-    inici = p + 1;
-  }
-
-  const int quants = n - 2;
-  if (!be || quants < 1 || camps[0] < 1 || camps[0] + quants - 1 > numeroCanals ||
-      camps[1] < 1 || camps[1] > 4) {
-    replyText(79, "ERROR");
-    return;
-  }
-
-  const int primer0 = camps[0] - 1;
-  const int escenaIndex = camps[1] - 1;
-  bool tocaSliders = false;
-  for (int k = 0; k < quants; k++) {
-    const int i = primer0 + k;
-    canalsData[i].valors[escenaIndex] = (uint8_t)camps[2 + k];
-    if (escenaIndex == EscenaActiva - 1) enviarCanalEscena(i, escenaIndex);
-    markCanalsDirty(i);
-    if (i + 1 >= Canal_1 && i + 1 <= Canal_3) tocaSliders = true;
-  }
-  // Mateix motiu que a handleChannelBulk(): si no es refresca V[1-3],
-  // Escenes() hi veuria un slider mogut i tornaria a posar el valor antic.
-  if (tocaSliders) RecuperarValorsCanals();
-
-  String reply = String(camps[0]) + "|" + String(camps[1]);
-  for (int k = 0; k < quants; k++) {
-    reply += "|" + String((int)canalsData[primer0 + k].valors[escenaIndex]);
-  }
-  replyText(79, reply.c_str());
-}
-
-// ---------------------------------------------------------------------------
-// Xarxa de dispositius (v3): protocol
-//
-//   V80=?                             -> números dels dispositius, "1,2,5"
-//   V80=n                             -> "n|adreça|canals|model|nom", o "n|0"
-//   V80=n|adreça|canals|model|nom     -> crea o canvia el dispositiu n (1-32)
-//   V80=n|0                           -> el treu, amb elements i valors
-//   V81=n                             -> "n|1,2,3": elements del dispositiu n
-//   V81=n|e                           -> "n|e|nom|R:1|G:2|B:3"
-//   V81=n|e|nom|R:1|G:2|B:3           -> crea o canvia l'element e. El número
-//                                        de cada atribut és el canal dins del
-//                                        dispositiu, comptant des de l'1
-//   V81=n|e|                          -> treu l'element
-//   V82=n|e|escena                    -> "n|e|escena|R:255|G:0|B:40"
-//   V82=n|e|escena|R:255|G:0          -> canvia aquests atributs. Si és
-//                                        l'escena activa, es veu a l'instant
-//
-// Tot el que assigna respon igual que la consulta, amb el que ha quedat
-// desat. Si alguna dada no és bona no es canvia res i respon "ERROR|motiu".
-//
-// Canviar l'adreça d'un dispositiu se n'emporta els elements, els noms, els
-// valors i les transicions. Els events (V77) van per número de canal i no es
-// mouen.
-// ---------------------------------------------------------------------------
 constexpr int MAX_CAMPS_XARXA = 20;
 
 int separaCamps(const String &text, String *camps, int maxim) {
@@ -2014,31 +2181,208 @@ void replyError(int index, const char *motiu) {
   replyText(index, text.c_str());
 }
 
-// Marca un tros sencer de canals com a pendent de desar, sense passar per
-// markCanalsDirty()/markNamesDirty() canal a canal (escriuen pel port sèrie).
+void handleChannelValues(const String &rawInput) {
+  String camps[2 + MAX_VALORS_V79];
+  const int n = separaCamps(rawInput, camps, 2 + MAX_VALORS_V79);
+  if (n < 3) {
+    replyError(79, "camps");
+    return;
+  }
+  const int quants = n - 2;
+  const int canal = llegirEnter(camps[0]);
+  if (canal < 1 || canal + quants - 1 > numeroCanals) {
+    replyError(79, "canal");
+    return;
+  }
+  const int escena = llegirEnter(camps[1]);
+  if (escena < 1 || escena > MAX_ESCENES) {
+    replyError(79, "escena");
+    return;
+  }
+  int canals0[MAX_VALORS_V79];
+  uint8_t finals[MAX_VALORS_V79];
+  for (int k = 0; k < quants; k++) {
+    const int valor = llegirEnter(camps[2 + k]);
+    if (valor < 0 || valor > 255) {
+      replyError(79, "valor");
+      return;
+    }
+    canals0[k] = canal - 1 + k;
+    finals[k] = valor;
+  }
+
+  posaFinals(canals0, finals, quants, escena - 1);
+  mostraCanalsCanviats(canal - 1, quants, escena);
+
+  String reply = String(canal) + "|" + String(escena);
+  for (int k = 0; k < quants; k++) {
+    reply += "|" + String((int)valorFinal(canals0[k], escena - 1));
+  }
+  replyText(79, reply.c_str());
+}
+
+// ---------------------------------------------------------------------------
+// Xarxa de dispositius (v3): protocol
+//
+//   V80=?                             -> números dels dispositius, "1,2,5"
+//   V80=n                             -> "n|adreça|canals|model|nom", o "n|0"
+//   V80=n|adreça|canals|model|nom     -> crea o canvia el dispositiu n (1-32)
+//   V80=n|0                           -> el treu, amb elements i valors
+//   V81=n                             -> "n|1,2,3": elements del dispositiu n
+//   V81=n|e                           -> "n|e|nom|R:1|G:2|B:3"
+//   V81=n|e|nom|R:1|G:2|B:3           -> crea o canvia l'element e. El número
+//                                        de cada atribut és el canal dins del
+//                                        dispositiu, comptant des de l'1
+//   V81=n|e|                          -> treu l'element
+//   V82=n|e|escena                    -> "n|e|escena|R:255|G:0|B:40|I:128"
+//   V82=n|e|escena|R:255|I:128        -> canvia aquests atributs. Si és
+//                                        l'escena activa, es veu a l'instant
+//
+// Un element amb R, G i B però sense canal I té intensitat virtual: a V82, R,
+// G, B i W són el color i I la intensitat, i per DMX surt color x I / 255. A
+// V81 aquesta I no hi surt, perquè no té canal.
+//
+// Tot el que assigna respon igual que la consulta, amb el que ha quedat
+// desat. Si alguna dada no és bona no es canvia res i respon "ERROR|motiu".
+//
+// Canviar l'adreça d'un dispositiu se n'emporta els elements, els noms, els
+// valors i les transicions. Els events (V77) van per número de canal i no es
+// mouen.
+// ---------------------------------------------------------------------------
+// Marca un tros sencer de canals com a pendent de desar.
 void marcaCanalsPendents(int primer0, int quants) {
   if (quants < 1) return;
   for (int t = primer0 / CHANNEL_CHUNK_SIZE; t <= (primer0 + quants - 1) / CHANNEL_CHUNK_SIZE; t++) {
-    canalsChunkDirty[t] = true;
-    namesChunkDirty[t] = true;
+    valorsPendents |= 1UL << t;
+    transicionsPendents |= 1UL << t;
     governPendent |= 1UL << t;
+    namesChunkDirty[t] = true;
   }
-  canalsDirty = true;
   namesDirty = true;
   lastChangeMillis = millis();
 }
 
-void mostraEscenaActiva(int primer0, int quants) {
-  for (int i = primer0; i < primer0 + quants; i++) enviarCanalEscena(i, EscenaActiva - 1);
-  RecuperarValorsCanals();  // els sliders v2 poden mirar aquests canals
+// Fa visible un canvi de dades d'una escena (0 = de totes). Amb el cicle en
+// marxa es refresca sempre: l'escena pot ser la que surt, encara que no sigui
+// l'activa a l'app.
+void mostraCanalsCanviats(int primer0, int quants, int escena) {
+  if (escena == 0 || escena == EscenaActiva || cicleEnMarxa()) {
+    for (int i = primer0; i < primer0 + quants; i++) enviarCanalEscena(i, EscenaActiva - 1);
+  }
+  // Refresca V[1-3]: si no, Escenes() hi veuria un slider mogut i tornaria a
+  // posar el valor antic.
+  RecuperarValorsCanals();
 }
 
 void buidaCanals(int primer0, int quants) {
   if (quants < 1) return;
-  memset(&canalsData[primer0], 0, quants * sizeof(CanalData));
+  for (int i = primer0; i < primer0 + quants; i++) posaCanalPerDefecte(i);
   memset(&govern[primer0], 0, quants * sizeof(GovernCanal));
   memset(&channelNames[primer0], 0, quants * sizeof(channelNames[0]));
   marcaCanalsPendents(primer0, quants);
+}
+
+// Dona a l'element e la composició nova (canals 0-based). quants = 0 el treu.
+// El que es veu no canvia: els canals conserven el valor final que tenien.
+//   - La transició és la que ja tenia l'element; si és nou, la del seu primer
+//     canal.
+//   - Si passa a tenir intensitat virtual, els valors se separen en color i
+//     intensitat. Si ja en tenia i els valors no canvien, es conserven els dos.
+void defineixElement(int n, int e, const int *canals, const char *atributs, int quants, const String &nom) {
+  CanalsElement vell;
+  llegeixElement(n, e, vell);
+
+  CanalsElement nou;
+  nou.quants = quants;
+  for (int k = 0; k < quants; k++) {  // ordenats per canal
+    int p = k;
+    while (p > 0 && nou.canals[p - 1] > canals[k]) {
+      nou.canals[p] = nou.canals[p - 1];
+      nou.atributs[p] = nou.atributs[p - 1];
+      p--;
+    }
+    nou.canals[p] = canals[k];
+    nou.atributs[p] = atributs[k];
+  }
+  nou.virt = teIntensitatVirtual(nou.atributs, quants);
+
+  for (int k = 0; k < vell.quants; k++) memset(channelNames[vell.canals[k]], 0, sizeof(channelNames[0]));
+  for (int k = 0; k < quants; k++) memset(channelNames[nou.canals[k]], 0, sizeof(channelNames[0]));
+  if (quants > 0) nom.toCharArray(channelNames[nou.canals[0]], MAX_CHANNEL_NAME_LENGTH + 1);
+
+  bool igual = vell.quants == quants;
+  for (int k = 0; k < quants && igual; k++) {
+    igual = vell.canals[k] == nou.canals[k] && vell.atributs[k] == nou.atributs[k];
+  }
+  if (igual) return;  // només ha canviat el nom
+
+  // Color, intensitat i valor final que tenia cada atribut de color.
+  static const char COLORS[] = {'R', 'G', 'B', 'W'};
+  uint8_t colorVell[4][MAX_ESCENES] = {}, finalVell[4][MAX_ESCENES] = {}, intensitatVella[MAX_ESCENES] = {};
+  bool teniaW = false;
+  for (int k = 0; k < vell.quants && vell.virt; k++) {
+    for (int c = 0; c < 4; c++) {
+      if (vell.atributs[k] != COLORS[c]) continue;
+      if (c == 3) teniaW = true;
+      for (int s = 0; s < MAX_ESCENES; s++) {
+        colorVell[c][s] = valorsCanal[vell.canals[k]].color[s];
+        intensitatVella[s] = valorsCanal[vell.canals[k]].intensitat[s];
+        finalVell[c][s] = valorFinal(vell.canals[k], s);
+      }
+    }
+  }
+  Transicio tr[MAX_ESCENES];
+  const int origen = vell.quants > 0 ? vell.canals[0] : nou.canals[0];
+  memcpy(tr, transicions[origen], sizeof(tr));
+
+  // Tots els canals tocats passen a tenir el seu valor final i prou.
+  for (int k = 0; k < vell.quants + quants; k++) {
+    const int i = k < vell.quants ? vell.canals[k] : nou.canals[k - vell.quants];
+    memset(&govern[i], 0, sizeof(GovernCanal));
+    for (int s = 0; s < MAX_ESCENES; s++) {
+      valorsCanal[i].color[s] = valorFinal(i, s);
+      valorsCanal[i].intensitat[s] = 255;
+    }
+  }
+  for (int k = 0; k < quants; k++) {
+    GovernCanal &g = govern[nou.canals[k]];
+    g.dispositiu = n;
+    g.element = e;
+    g.atribut = nou.atributs[k];
+    memcpy(transicions[nou.canals[k]], tr, sizeof(tr));
+  }
+  if (!nou.virt) return;
+
+  for (int s = 0; s < MAX_ESCENES; s++) {
+    uint8_t finals[MAX_ATRIBUTS];
+    bool mateixos = vell.virt;
+    for (int k = 0; k < quants; k++) {
+      finals[k] = valorFinal(nou.canals[k], s);
+      for (int c = 0; c < 4; c++) {
+        if (nou.atributs[k] != COLORS[c]) continue;
+        if (finals[k] != finalVell[c][s]) mateixos = false;
+        // Color que quedarà si tot és negre: el que hi havia, o blanc.
+        uint8_t color = c == 3 ? 0 : 255;
+        if (vell.virt && (c != 3 || teniaW)) color = colorVell[c][s];
+        valorsCanal[nou.canals[k]].color[s] = color;
+        valorsCanal[nou.canals[k]].intensitat[s] = intensitatVella[s];
+      }
+    }
+    if (!mateixos) separaColor(nou, finals, s);
+  }
+}
+
+// En escurçar un dispositiu, treu dels elements els canals que es perden.
+void retallaElements(int n, int primerPerdut0) {
+  for (int e = 1; e <= 255; e++) {
+    CanalsElement el;
+    if (!llegeixElement(n, e, el)) continue;
+    int queden = 0;
+    while (queden < el.quants && el.canals[queden] < primerPerdut0) queden++;
+    if (queden == el.quants) continue;
+    const String nom = channelNames[el.canals[0]];
+    defineixElement(n, e, el.canals, el.atributs, queden, nom);
+  }
 }
 
 int ultimCanalXarxa() {
@@ -2093,7 +2437,7 @@ void handleDispositiu(const String &rawInput) {
       buidaCanals(primer0, canals);
       memset(&d, 0, sizeof(d));
       dispositiusPendents |= 1UL << (n - 1);
-      mostraEscenaActiva(primer0, canals);
+      mostraCanalsCanviats(primer0, canals, 0);
     }
     responDispositiu(n);
     return;
@@ -2119,12 +2463,15 @@ void handleDispositiu(const String &rawInput) {
     const int nou0 = adreca - 1;
     const int comuns = min((int)d.canals, canals);
     if (canals < d.canals) {
+      retallaElements(n, vell0 + canals);
+      marcaCanalsPendents(vell0, canals);
       buidaCanals(vell0 + canals, d.canals - canals);
-      mostraEscenaActiva(vell0 + canals, d.canals - canals);
+      mostraCanalsCanviats(vell0 + canals, d.canals - canals, 0);
     }
     if (nou0 != vell0) {
       // memmove: els dos blocs es poden trepitjar (moure un sol canal).
-      memmove(&canalsData[nou0], &canalsData[vell0], comuns * sizeof(CanalData));
+      memmove(&valorsCanal[nou0], &valorsCanal[vell0], comuns * sizeof(ValorsCanal));
+      memmove(&transicions[nou0], &transicions[vell0], comuns * sizeof(transicions[0]));
       memmove(&govern[nou0], &govern[vell0], comuns * sizeof(GovernCanal));
       memmove(&channelNames[nou0], &channelNames[vell0], comuns * sizeof(channelNames[0]));
       marcaCanalsPendents(nou0, comuns);
@@ -2132,7 +2479,7 @@ void handleDispositiu(const String &rawInput) {
       for (int i = vell0; i < vell0 + comuns; i++) {
         if (i < nou0 || i >= nou0 + comuns) buidaCanals(i, 1);
       }
-      mostraEscenaActiva(vell0, comuns);
+      mostraCanalsCanviats(vell0, comuns, 0);
     }
   }
 
@@ -2152,7 +2499,7 @@ void handleDispositiu(const String &rawInput) {
     V[40] = numeroCanals;
     markParamsDirty();
   }
-  mostraEscenaActiva(adreca - 1, canals);
+  mostraCanalsCanviats(adreca - 1, canals, 0);
   responDispositiu(n);
 }
 
@@ -2231,7 +2578,6 @@ void handleElement(const String &rawInput) {
   const int quantsAtributs = quants - 3;
   char atributs[MAX_CAMPS_XARXA];
   int canals[MAX_CAMPS_XARXA];
-  int primer0 = MAX_CANALS;
   for (int k = 0; k < quantsAtributs; k++) {
     if (!llegirAtribut(camps[3 + k], atributs[k], canals[k])) {
       replyError(81, "atribut");
@@ -2253,27 +2599,26 @@ void handleElement(const String &rawInput) {
       replyError(81, motiu.c_str());
       return;
     }
-    primer0 = min(primer0, base0 + canals[k] - 1);
   }
 
-  for (int i = base0; i < base0 + d.canals; i++) {
-    if (govern[i].dispositiu != n || govern[i].element != e) continue;
-    memset(&govern[i], 0, sizeof(GovernCanal));
-    memset(channelNames[i], 0, sizeof(channelNames[i]));
-  }
-  for (int k = 0; k < quantsAtributs; k++) {
-    GovernCanal &g = govern[base0 + canals[k] - 1];
-    g.dispositiu = n;
-    g.element = e;
-    g.atribut = atributs[k];
-    memset(channelNames[base0 + canals[k] - 1], 0, sizeof(channelNames[0]));
-  }
-  if (quantsAtributs > 0) {
-    sanitizeText(camps[2], MAX_CHANNEL_NAME_LENGTH)
-        .toCharArray(channelNames[primer0], MAX_CHANNEL_NAME_LENGTH + 1);
-  }
+  int canals0[MAX_CAMPS_XARXA];
+  for (int k = 0; k < quantsAtributs; k++) canals0[k] = base0 + canals[k] - 1;
+  defineixElement(n, e, canals0, atributs, quantsAtributs, sanitizeText(camps[2], MAX_CHANNEL_NAME_LENGTH));
   marcaCanalsPendents(base0, d.canals);
   responElement(n, e);
+}
+
+// Error respost i false si el dispositiu o l'element no existeixen.
+bool comprovaElement(int index, int n, int e, CanalsElement &el) {
+  if (n < 1 || n > MAX_DISPOSITIUS || dispositius[n - 1].adreca == 0) {
+    replyError(index, "dispositiu");
+    return false;
+  }
+  if (e < 1 || e > 255 || !llegeixElement(n, e, el)) {
+    replyError(index, "element");
+    return false;
+  }
+  return true;
 }
 
 void handleEstatElement(const String &rawInput) {
@@ -2282,59 +2627,215 @@ void handleEstatElement(const String &rawInput) {
   const int n = quants >= 3 ? llegirEnter(camps[0]) : -1;
   const int e = quants >= 3 ? llegirEnter(camps[1]) : -1;
   const int escena = quants >= 3 ? llegirEnter(camps[2]) : -1;
-  if (n < 1 || n > MAX_DISPOSITIUS || dispositius[n - 1].adreca == 0) {
-    replyError(82, "dispositiu");
-    return;
-  }
-  if (e < 1 || e > 255 || primerCanalElement(n, e) < 0) {
-    replyError(82, "element");
-    return;
-  }
-  if (escena < 1 || escena > 4) {
+  CanalsElement el;
+  if (!comprovaElement(82, n, e, el)) return;
+  if (escena < 1 || escena > MAX_ESCENES) {
     replyError(82, "escena");
     return;
   }
+  const int s = escena - 1;
 
-  const int base0 = dispositius[n - 1].adreca - 1;
-  const int fi0 = base0 + dispositius[n - 1].canals;
+  // Es comprova tot abans de tocar res.
+  constexpr int INTENSITAT_VIRTUAL = -1;
   int canal0[MAX_CAMPS_XARXA];
   int valors[MAX_CAMPS_XARXA];
   for (int k = 3; k < quants; k++) {
     char atribut;
-    if (!llegirAtribut(camps[k], atribut, valors[k]) || valors[k] > 255) {
-      replyError(82, "atribut");
-      return;
-    }
-    canal0[k] = -1;
-    for (int i = base0; i < fi0 && canal0[k] < 0; i++) {
-      if (govern[i].dispositiu == n && govern[i].element == e && govern[i].atribut == atribut) {
-        canal0[k] = i;
+    bool trobat = false;
+    if (llegirAtribut(camps[k], atribut, valors[k]) && valors[k] <= 255) {
+      if (el.virt && atribut == 'I') {
+        canal0[k] = INTENSITAT_VIRTUAL;
+        trobat = true;
+      }
+      for (int j = 0; j < el.quants && !trobat; j++) {
+        if (el.atributs[j] != atribut) continue;
+        canal0[k] = el.canals[j];
+        trobat = true;
       }
     }
-    if (canal0[k] < 0) {
+    if (!trobat) {
       replyError(82, "atribut");
       return;
     }
   }
   for (int k = 3; k < quants; k++) {
-    canalsData[canal0[k]].valors[escena - 1] = (uint8_t)valors[k];
-    canalsChunkDirty[canal0[k] / CHANNEL_CHUNK_SIZE] = true;
-    if (escena == EscenaActiva) enviarCanalEscena(canal0[k], escena - 1);
+    if (canal0[k] != INTENSITAT_VIRTUAL) {
+      valorsCanal[canal0[k]].color[s] = valors[k];
+      marcaValors(canal0[k]);
+      continue;
+    }
+    for (int j = 0; j < el.quants; j++) {
+      if (!esDeColor(el.atributs[j])) continue;
+      valorsCanal[el.canals[j]].intensitat[s] = valors[k];
+      marcaValors(el.canals[j]);
+    }
   }
   if (quants > 3) {
-    canalsDirty = true;
-    lastChangeMillis = millis();
-    RecuperarValorsCanals();
+    for (int j = 0; j < el.quants; j++) mostraCanalsCanviats(el.canals[j], 1, escena);
   }
 
   String reply = String(n) + "|" + String(e) + "|" + String(escena);
-  for (int i = base0; i < fi0; i++) {
-    if (govern[i].dispositiu != n || govern[i].element != e) continue;
+  int intensitat = 0;
+  for (int j = 0; j < el.quants; j++) {
     reply += "|";
-    reply += govern[i].atribut;
-    reply += ":" + String((int)canalsData[i].valors[escena - 1]);
+    reply += el.atributs[j];
+    reply += ":" + String((int)valorsCanal[el.canals[j]].color[s]);
+    if (esDeColor(el.atributs[j])) intensitat = valorsCanal[el.canals[j]].intensitat[s];
   }
+  if (el.virt) reply += "|I:" + String(intensitat);
   replyText(82, reply.c_str());
+}
+
+// ---------------------------------------------------------------------------
+// Transicions i escenes (v3): protocol
+//
+//   V83=n|e|t                      -> "n|e|t|corba|inici|final"
+//   V83=n|e|t|corba|inici|final    -> canvia la transició t (1-8: de l'escena t
+//                                     a la següent) de tot l'element. Corba:
+//                                     0 lineal, 1 salt (inici = final),
+//                                     2 lent al principi, 3 lent al final
+//   V84=?                          -> "0|nombre|màxim" d'escenes
+//   V84=0|nombre                   -> canvia el nombre. No toca les durades ni
+//                                     cap escena, i atura el cicle
+//   V84=escena                     -> "escena|nom|durada|transició"
+//   V84=escena|nom|durada|transició-> canvia. Dècimes de segon, mínim 1; el
+//                                     cicle no pot passar de 70 minuts
+//   V85=escena                     -> atura el cicle i ensenya l'escena. Passa
+//                                     al mode 7 sense desar-ho: en engegar, es
+//                                     torna al mode que hi havia
+//
+// Errors com a V80-V82: "ERROR|motiu", i no es canvia res.
+// ---------------------------------------------------------------------------
+void handleTransicio(const String &rawInput) {
+  String camps[MAX_CAMPS_XARXA];
+  const int quants = separaCamps(rawInput, camps, MAX_CAMPS_XARXA);
+  if (quants != 3 && quants != 6) {
+    replyError(83, "camps");
+    return;
+  }
+  const int n = llegirEnter(camps[0]);
+  const int e = llegirEnter(camps[1]);
+  const int t = llegirEnter(camps[2]);
+  CanalsElement el;
+  if (!comprovaElement(83, n, e, el)) return;
+  if (t < 1 || t > MAX_ESCENES) {
+    replyError(83, "transicio");
+    return;
+  }
+
+  if (quants == 6) {
+    const int corba = llegirEnter(camps[3]);
+    const int inici = llegirEnter(camps[4]);
+    const int fi = llegirEnter(camps[5]);
+    if (corba < LINEAL || corba > EASE_OUT) {
+      replyError(83, "corba");
+      return;
+    }
+    if (inici < 0 || fi > 100 || inici > fi || (corba == SALT && inici != fi)) {
+      replyError(83, "percentatge");
+      return;
+    }
+    Transicio tr;
+    tr.tipus = corba;
+    tr.inici = inici;
+    tr.fi = fi;
+    posaTransicio(el.canals[0], t - 1, tr);
+    if (cicleEnMarxa()) {
+      for (int k = 0; k < el.quants; k++) recalcularCanalNormal(el.canals[k]);
+    }
+  }
+
+  const Transicio &tr = transicions[el.canals[0]][t - 1];
+  const String reply = String(n) + "|" + String(e) + "|" + String(t) + "|" + String((int)tr.tipus) +
+                       "|" + String((int)tr.inici) + "|" + String((int)tr.fi);
+  replyText(83, reply.c_str());
+}
+
+void responNombreEscenes() {
+  const String reply = "0|" + String(NumeroEscenes) + "|" + String(MAX_ESCENES);
+  replyText(84, reply.c_str());
+}
+
+void handleEscena(const String &rawInput) {
+  String camps[MAX_CAMPS_XARXA];
+  const int quants = separaCamps(rawInput, camps, MAX_CAMPS_XARXA);
+  const int escena = quants > 0 ? llegirEnter(camps[0]) : -1;
+  if (escena < 0 || escena > MAX_ESCENES) {
+    replyError(84, "escena");
+    return;
+  }
+
+  if (escena == 0) {
+    if (quants > 2) {
+      replyError(84, "camps");
+      return;
+    }
+    if (quants == 2) {
+      const int nombre = llegirEnter(camps[1]);
+      if (nombre < 1 || nombre > MAX_ESCENES) {
+        replyError(84, "nombre");
+        return;
+      }
+      if (!canviaNombreEscenes(nombre)) {
+        replyError(84, "cicle");
+        return;
+      }
+    }
+    responNombreEscenes();
+    return;
+  }
+
+  const int fase = (escena - 1) * 2;
+  if (quants != 1) {
+    if (quants != 4) {
+      replyError(84, "camps");
+      return;
+    }
+    const int durada = llegirEnter(camps[2], 5);
+    const int transicio = llegirEnter(camps[3], 5);
+    if (durada < 1 || transicio < 1 || durada > 65535 || transicio > 65535) {
+      replyError(84, "durada");
+      return;
+    }
+    // Una escena inactiva no compta per al cicle, però ha de cabre-hi.
+    const uint32_t altres = escena <= NumeroEscenes
+        ? duradaCicleDs(NumeroEscenes) - Parametres.durades[fase] - Parametres.durades[fase + 1]
+        : 0;
+    const uint32_t total = altres + durada + transicio;
+    if (escena <= NumeroEscenes ? cicleMassaLlarg(total) : total > MAX_CICLE_DS) {
+      replyError(84, "cicle");
+      return;
+    }
+    Parametres.durades[fase] = durada;
+    Parametres.durades[fase + 1] = transicio;
+    markParamsDirty();
+    memset(nomsEscena[escena - 1], 0, sizeof(nomsEscena[0]));
+    sanitizeText(camps[1], MAX_NOM_ESCENA).toCharArray(nomsEscena[escena - 1], MAX_NOM_ESCENA + 1);
+    nomsEscenaDirty = true;
+    mostraTemps();
+  }
+
+  const String reply = String(escena) + "|" + String(nomsEscena[escena - 1]) + "|" +
+                       String((int)Parametres.durades[fase]) + "|" +
+                       String((int)Parametres.durades[fase + 1]);
+  replyText(84, reply.c_str());
+}
+
+void handleMostraEscena(const String &rawInput) {
+  const int escena = llegirEnter(rawInput);
+  if (escena < 1 || escena > NumeroEscenes) {
+    replyError(85, "escena");
+    return;
+  }
+  // V[11] i EstatSelector alhora, i Parametres.EstatSelector no: si no, loop()
+  // hi veuria un canvi de mode i el desaria.
+  V[11] = EstatSelector = 7;
+  PararReproduccio();
+  V[35] = 0;
+  V[9] = EscenaActiva = escena;
+  aplicarSelector((escena - 1) * 2);
+  RecuperarValorsCanals();
+  replyText(85, String(escena).c_str());
 }
 
 // V77: consulta o assignació massiva d'UN event explícit (0-9), mateix
@@ -2425,6 +2926,9 @@ void handleRequest(int index) {
     case 80:
       responLlistaDispositius();
       break;
+    case 84:
+      responNombreEscenes();
+      break;
     case 68:
       replyText(68, pessebeName.c_str());
       break;
@@ -2483,6 +2987,12 @@ void processFrame(const String &body) {
     handleElement(rhs);
   } else if (index == 82) {
     handleEstatElement(rhs);
+  } else if (index == 83) {
+    handleTransicio(rhs);
+  } else if (index == 84) {
+    handleEscena(rhs);
+  } else if (index == 85) {
+    handleMostraEscena(rhs);
   } else if (index == 77) {
     handleEventBulk(rhs);
   } else if (index == 78) {
@@ -2517,7 +3027,7 @@ void feedByte(char c) {
 // Buida la cua de trossos rebuts per BLE (omplerta pel callback onWrite(),
 // que corre a la tasca de l'stack BLE, no a loop()) i alimenta cada byte a
 // feedByte() — aquí, dins loop(), és on realment es crida processFrame()/
-// handleWrite() i es toca tot l'estat global (V[], canalsData...), mai
+// handleWrite() i es toca tot l'estat global (V[], valorsCanal...), mai
 // directament des del callback (vegeu el comentari de capçalera
 // "Concurrència").
 void drainBleRxQueue() {
@@ -2602,11 +3112,7 @@ void setup() {
   memset(V, 0, sizeof(V));
   memset(canalForcatPerEvent, -1, sizeof(canalForcatPerEvent));
 
-  loadParams();
-  loadCanals();
-  loadNames();
-  loadEvents();
-  loadXarxa();
+  carregaDades();
   loadBtName();
   loadPin();
 
@@ -2622,31 +3128,7 @@ void setup() {
   V[11] = Parametres.EstatSelector;
   EstatSelector = Parametres.EstatSelector;
 
-  switch (EstatSelector) {
-    case 1:
-      NouCicle();
-      break;
-    case 2:
-      aplicarSelector(1);
-      break;
-    case 3:
-      aplicarSelector(1);
-      break;
-    case 4:
-      aplicarSelector(2);
-      break;
-    case 5:
-      aplicarSelector(4);
-      break;
-    case 6:
-      aplicarSelector(6);
-      break;
-    case 7:
-      RecuperarValorsCanals();
-      break;
-    default:
-      break;
-  }
+  aplicaMode();
 
   V[41] = 0;
   actualitzarModeLed();
@@ -2670,31 +3152,7 @@ void loop() {
     PararReproduccio();
     markParamsDirty();
 
-    switch (EstatSelector) {
-      case 1:
-        NouCicle();
-        break;
-      case 2:
-        aplicarSelector(1);
-        break;
-      case 3:
-        aplicarSelector(1);
-        break;
-      case 4:
-        aplicarSelector(2);
-        break;
-      case 5:
-        aplicarSelector(4);
-        break;
-      case 6:
-        aplicarSelector(6);
-        break;
-      case 7:
-        RecuperarValorsCanals();
-        break;
-      default:
-        break;
-    }
+    aplicaMode();
   }
 
   if (EstatSelector == 1 && NumeroEscenes == 1) {
@@ -2727,7 +3185,7 @@ void loop() {
     // V[50]==8 (pantalla RGB) tracta els mateixos V[1]/V[2]/V[3] que la
     // pantalla de Canals (V[50]==5) — sense aquesta crida, els canvis fets
     // des de la roda RGB es quedaven a V[] sense aplicar-se mai a
-    // canalsData/DMX fins que l'usuari tornava a la pantalla de Canals
+    // valorsCanal/DMX fins que l'usuari tornava a la pantalla de Canals
     // (que sí crida Escenes()). Ja hi era al firmware clàssic
     // (ARDMX4.ino), es va perdre en portar el codi aquí.
     if (V[50] == 5 || V[50] == 8) Escenes();
@@ -2739,16 +3197,19 @@ void loop() {
 
   // Desats amb debounce — com a màxim UN per volta (else if): cada desat ja
   // bloqueja loop()/DMX uns ms mentre escriu a flash, i com que
-  // paramsDirty/canalsDirty/namesDirty comparteixen el mateix
-  // lastChangeMillis, més d'un podia arribar dirty alhora (p.ex. V71 marca
-  // canalsDirty i namesDirty juntes) i apilar-se en un sol bloqueig llarg
+  // totes les dades comparteixen el mateix lastChangeMillis, més d'una podia arribar dirty alhora (p.ex. V71 marca
+  // valors i noms junts) i apilar-se en un sol bloqueig llarg
   // dins la mateixa volta — mateix motiu que a ardmx-one-firmware.
   if (paramsDirty && millis() - lastChangeMillis > SAVE_DEBOUNCE_MS) {
     saveParams();
-  } else if (canalsDirty && millis() - lastChangeMillis > SAVE_DEBOUNCE_MS) {
-    saveCanals();
+  } else if (valorsPendents && millis() - lastChangeMillis > SAVE_DEBOUNCE_MS) {
+    saveValors();
+  } else if (transicionsPendents && millis() - lastChangeMillis > SAVE_DEBOUNCE_MS) {
+    saveTransicions();
   } else if (namesDirty && millis() - lastChangeMillis > SAVE_DEBOUNCE_MS) {
     saveNames();
+  } else if (nomsEscenaDirty && millis() - lastChangeMillis > SAVE_DEBOUNCE_MS) {
+    saveNomsEscena();
   } else if (eventsDirty && millis() - lastChangeMillis > SAVE_DEBOUNCE_MS) {
     saveEvents();
   } else if ((dispositiusPendents || governPendent) && millis() - lastChangeMillis > SAVE_DEBOUNCE_MS) {

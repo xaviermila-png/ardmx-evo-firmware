@@ -1,0 +1,157 @@
+<!DOCTYPE html>
+<html lang="ca"><head><meta charset="utf-8"><title>EVO v3: prova del cicle</title>
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+:root{color-scheme:light dark;--bg:light-dark(#fff,#17112a);--ink:light-dark(#221a33,#f1ecfb);--dim:light-dark(#655e7a,#b3a9cc);--soft:light-dark(#efeafb,#261d42);--line:light-dark(#c9bde8,#4a3c74);--p:light-dark(#5e35b1,#b79df0);--onp:light-dark(#fff,#1c1236);--bad:light-dark(#a8321a,#ffa78f)}
+*{box-sizing:border-box}body{margin:0 auto;max-width:640px;padding:16px;background:var(--bg);color:var(--ink);font:16px/1.5 system-ui,sans-serif}
+h1{font-size:22px;line-height:1.2;margin:0}h2{font-size:18px;margin:26px 0 8px}p{margin:4px 0 12px}.dim,small{color:var(--dim)}small{font-size:14px}
+button,input{font:inherit;color:inherit}button{min-height:48px;border-radius:24px;border:1px solid var(--line);background:none;padding:0 20px;font-weight:600;cursor:pointer}
+button.p{background:var(--p);color:var(--onp);border-color:var(--p)}button:disabled{opacity:.5;cursor:default}:focus-visible{outline:3px solid var(--p);outline-offset:2px}
+.row{display:flex;gap:12px;align-items:end;flex-wrap:wrap}label{display:block}
+input[type=number],input[type=text]{min-height:48px;border:1px solid var(--line);border-radius:10px;background:var(--bg);padding:0 12px;width:100%}
+.g{background:var(--soft);border-radius:14px;padding:14px;margin-bottom:12px}.g .cap{display:flex;gap:12px;align-items:center}.g .cap input[type=text]{flex:1;min-width:0;font-weight:600}
+input[type=color]{width:56px;height:48px;border:0;padding:0;background:none;flex:none}
+.at{display:grid;grid-template-columns:78px minmax(0,1fr) 40px;gap:8px;align-items:center;min-height:44px}.at output{text-align:right;font-variant-numeric:tabular-nums}input[type=range]{width:100%;height:36px;accent-color:var(--p);margin:0}
+h3{font-size:16px;margin:18px 0 8px}.nota{font-size:15px;margin:0 0 10px}.sep label{margin-bottom:10px}
+#llista button{display:block;width:100%;text-align:left;border-radius:14px;margin-bottom:8px;padding:8px 16px}#llista button[aria-pressed=true]{background:var(--soft);border:2px solid var(--p)}tr.cap th{padding-top:20px;color:var(--ink);font-weight:700}
+#msg{font-weight:600;min-height:24px;margin:12px 0}#msg.bad{color:var(--bad)}
+table{width:100%;border-collapse:collapse;font-size:15px}td,th{text-align:left;padding:7px 8px 7px 0;border-bottom:1px solid var(--line);font-weight:400}th{color:var(--dim)}td:first-child{font-variant-numeric:tabular-nums}
+pre{font-size:12px;white-space:pre-wrap;word-break:break-all;max-height:220px;overflow:auto;background:var(--soft);padding:10px;border-radius:10px}summary{cursor:pointer;min-height:44px;padding-top:10px}[hidden]{display:none!important}
+#fases{display:flex;gap:8px;flex-wrap:wrap}#fases button{min-width:48px;padding:0 14px;border-radius:14px}#fases button[aria-pressed=true]{background:var(--soft);border:2px solid var(--p)}
+progress{width:100%;height:14px;accent-color:var(--p)}select{font:inherit;color:inherit;background:var(--bg);min-height:48px;border:1px solid var(--line);border-radius:10px;padding:0 10px;width:100%}
+.dos{display:grid;grid-template-columns:minmax(0,1fr) minmax(0,1fr);gap:12px;margin-top:10px}.g .tr{border-top:1px solid var(--line);margin-top:10px;padding-top:10px}.at{grid-template-columns:86px minmax(0,1fr) 52px}.g b{flex:1;min-width:0;overflow-wrap:anywhere}
+</style></head><body>
+<h1>Prova del cicle</h1><p class="dim">Escenes, transicions i intensitat. Per a un ARDMX EVO v3 de taller amb els dispositius ja afegits.</p>
+<button class="p" id="con">Connecta amb l’EVO</button>
+<div id="msg" role="status"></div>
+<div id="pinb" hidden class="row"><label style="flex:1">PIN de l’EVO<input id="pin" type="text" inputmode="numeric" maxlength="4" autocomplete="off"></label><button id="pinok">Entra</button></div>
+<main id="m" hidden>
+<h2>El cicle</h2>
+<div class="row"><button class="p" id="engega">Engega</button><button id="pausa" disabled>Pausa</button><button id="atura" disabled>Atura</button></div>
+<p id="fase" style="margin:12px 0 4px">Aturat</p><progress id="barra" max="1" value="0" aria-label="Progrés del cicle"></progress>
+<div class="row" style="margin-top:12px"><label style="flex:1">Nombre d’escenes<select id="nombre"></select></label></div>
+<p class="dim" id="total" style="margin-top:8px"></p>
+<h2>Les escenes</h2><p class="dim">Tocar una escena atura el cicle i l’ensenya.</p>
+<div id="fases"></div>
+<div class="g" style="margin-top:12px"><label>Nom de l’escena<input id="nom" type="text" maxlength="24" autocomplete="off"></label>
+<div class="dos"><label>Durada (s)<input id="durada" type="number" min="0.1" step="0.1" inputmode="decimal"></label><label><span id="cap"></span><input id="trans" type="number" min="0.1" step="0.1" inputmode="decimal"></label></div></div>
+<h2 id="telements">Els elements</h2><div id="gr"></div>
+<button id="llegeix">Torna-ho a llegir tot de l’EVO</button>
+</main>
+<details><summary>Missatges amb l’EVO</summary><pre id="log"></pre></details>
+<script>
+const $=i=>document.getElementById(i),SRV='74fdf89b-a063-48f4-837d-03462d2b3687',WR='c7e05764-94cb-4a2f-8cd4-4751163c58ad',NT='dd2a9ece-4964-4f42-b986-36719d38b2a3';
+const NOMA={R:'Vermell',G:'Verd',B:'Blau',W:'Blanc',E:'Estroboscopi',X:'No determinat'},CORBES=['Lineal','Salt','Lenta al principi','Lenta al final'];
+const ERR={cicle:'El cicle passaria de 70 minuts. No s’ha canviat res.',durada:'La durada ha de ser com a mínim de 0,1 segons.',escena:'Aquesta escena no és activa.',element:'Aquest element ja no hi és. Torna-ho a llegir tot.',dispositiu:'Aquest dispositiu ja no hi és. Torna-ho a llegir tot.',percentatge:'L’inici no pot passar del final.'};
+let wr=null,buf='',espera=null,cua=Promise.resolve(),dev=null,gen=0,dec=new TextDecoder();
+// ESC: les escenes {nom,d,t} amb durades en dècimes. n: quantes n'hi ha d'actives. sel: la triada.
+// EL: els elements {d,e,nom,disp,at:['R',...],v:{R:255,...,I:128},tr:{corba,inici,fi}} a l'escena triada.
+let ESC=[],n=0,max=8,sel=1,EL=[],estat='aturat',lectura=0;
+const log=t=>{$('log').textContent=(t+'\n'+$('log').textContent).slice(0,6000)};
+const msg=(t,b)=>{$('msg').textContent=t;$('msg').className=b?'bad':''};
+// Un sol descodificador: una lletra amb accent pot arribar partida entre dos paquets.
+function rep(ev){buf+=dec.decode(ev.target.value,{stream:true});let a;while((a=buf.indexOf('$'))>=0){const f=buf.slice(buf.lastIndexOf('!',a)+1,a);buf=buf.slice(a+1);log('← '+f);const q=f.indexOf('=');if(espera&&f.slice(0,q)==espera.v&&(f.startsWith('ERROR',q+1)||(espera.p.test?.(f.slice(q+1))??f.startsWith(espera.p,q+1)))){const e=espera;espera=null;clearTimeout(e.t);e.ok(f.slice(q+1))}}}
+async function envia(t){if(!wr)throw Error('No hi ha connexió amb l’EVO.');log('→ '+t);const b=new TextEncoder().encode(t);for(let i=0;i<b.length;i+=180)await wr.writeValueWithResponse(b.slice(i,i+180))}
+// p0: com ha de començar la resposta, o quina forma ha de tenir. Així una resposta endarrerida no es pren per una altra.
+function demana(v,x,p0=''){const g=gen,p=cua.then(async()=>{if(g!=gen)throw Error('S’ha tallat la connexió.');let r;const s=new Promise((ok,no)=>{r={v:'V'+v,p:p0,ok,no,t:setTimeout(()=>{if(espera==r)espera=null;no(Error('L’EVO no ha respost.'))},3000)}});s.catch(()=>{});espera=r;try{await envia(`!V${v}=${x}$`)}catch(e){clearTimeout(r.t);if(espera==r)espera=null;throw e}return s});cua=p.catch(()=>{});return p}
+async function mana(v,x,p0){const r=await demana(v,x,p0);if(r.startsWith('ERROR')){const[,k,n]=r.split('|');throw Error(ERR[k]||'L’EVO ho ha rebutjat: '+(k||'error')+'.')}return r}
+const prova=f=>async(...a)=>{try{await f(...a)}catch(e){if(e.name!='NotFoundError')msg(e.message,1)}};
+const esc=t=>t.replace(/[&<>"]/g,c=>'&#'+c.charCodeAt(0)+';'),nomE=s=>ESC[s-1]?.nom||'Escena '+s,seg=ds=>(ds/10).toLocaleString('ca',{maximumFractionDigits:1}),seguent=s=>s<n?s+1:1;
+// L'EVO compta els noms en bytes, i una lletra amb accent en gasta dos.
+const talla=(t,m)=>{const c=[...t.replace(/[!$|]/g,'')];while(new TextEncoder().encode(c.join('')).length>m)c.pop();return c.join('')};
+// Ordres sense resposta (V12, V13, V50): van a la mateixa cua, i es llegeix el valor per saber que han arribat.
+const posaV=async(i,x)=>{const p=cua.then(()=>envia(`!V${i}=${x}$`));cua=p.catch(()=>{});await p;return+(await demana(i,'?'))};
+
+$('con').onclick=prova(async()=>{
+ if(dev?.gatt.connected){dev.gatt.disconnect();return}
+ if(!navigator.bluetooth)throw Error('Aquest navegador no té Bluetooth. Obre la pàgina amb Chrome, a l’ordinador o en un Android.');
+ dev=await navigator.bluetooth.requestDevice({filters:[{services:[SRV]}]});
+ dev.ongattserverdisconnected=()=>{gen++;wr=null;buf='';dec=new TextDecoder();if(espera){clearTimeout(espera.t);espera.no(Error('S’ha tallat la connexió.'));espera=null}posaEstat('aturat');$('m').hidden=$('pinb').hidden=true;$('con').textContent='Connecta amb l’EVO';msg('Desconnectat.')};
+ msg('Connectant…');const s=await(await dev.gatt.connect()).getPrimaryService(SRV),c=await s.getCharacteristic(NT);wr=await s.getCharacteristic(WR);c.oncharacteristicvaluechanged=rep;await c.startNotifications();$('con').textContent='Desconnecta';
+ const id=JSON.parse(await demana(64,'?'));
+ if(id.tipus!='ARDMX_EVO'||!(id.escenes_max>4)){dev.gatt.disconnect();throw Error(`Això és un ${id.tipus} amb firmware ${id.firmware} sense escenes de la v3. Cal carregar-hi el firmware nou.`)}
+ if(id.pin){$('pinb').hidden=false;msg('Aquest EVO demana PIN.');return}await entra()});
+$('pinok').onclick=prova(async()=>{if(await demana(73,$('pin').value)!='OK')throw Error('El PIN no és bo.');$('pin').value='';$('pinb').hidden=true;await entra()});
+// V85 atura el cicle sense desar el mode: si l'EVO estava en Automàtic, hi torna en engegar-se.
+async function entra(){msg('Llegint l’EVO…');sel=1;await mana(85,1);await posaV(50,1);await llegeixTot();$('m').hidden=false;msg('Connectat a '+(dev.name||'l’EVO')+'.')}
+
+async function llegeixEscenes(){
+ const[,k,m]=(await mana(84,'?')).split('|').map(Number),N=[];n=k;max=m;
+ for(let s=1;s<=max;s++){const[,nom,d,t]=(await mana(84,s,s+'|')).split('|');N.push({nom,d:+d,t:+t})}
+ ESC=N;if(sel>n)sel=1}
+async function llegeixTot(){
+ await llegeixEscenes();const N=[],l=++lectura;
+ for(const d of(await mana(80,'?',/^[\d,]*$/)).split(',').filter(Boolean)){
+  const disp=(await mana(80,d,d+'|')).split('|')[4]||'Dispositiu '+d;
+  for(const e of(await mana(81,d,RegExp(`^${d}\\|[\\d,]*$`))).split('|')[1].split(',').filter(Boolean)){const x=(await mana(81,d+'|'+e,`${d}|${e}|`)).split('|');N.push({d:+d,e:+e,disp,nom:x[2],at:x.slice(3).map(t=>t[0]),c:Math.min(...x.slice(3).map(t=>+t.slice(2)))})}}
+ N.sort((a,b)=>a.d-b.d||a.c-b.c);
+ if(l==lectura)await llegeixEscena(N)}
+const valors=r=>Object.fromEntries(r.split('|').slice(3).map(t=>[t[0],+t.slice(2)])),transicio=r=>{const[,,,corba,inici,fi]=r.split('|').map(Number);return{corba,inici,fi}};
+async function llegeixEscena(N=EL.map(x=>({...x,vol:0,pend:null}))){
+ const l=++lectura,s=sel;
+ for(const x of N){const k=`${x.d}|${x.e}|${s}`;x.s=s;x.v=valors(await mana(82,k,k+'|'));x.tr=transicio(await mana(83,k,k+'|'));if(l!=lectura)return}
+ EL=N;pinta()}
+
+function pinta(){
+ $('nombre').innerHTML=Array.from({length:max},(_,i)=>`<option${i+1==n?' selected':''}>${i+1}</option>`).join('');
+ pintaEscenes();const x=ESC[sel-1];$('nom').value=x.nom;$('nom').placeholder='Escena '+sel;$('durada').value=x.d/10;$('trans').value=x.t/10;
+ $('cap').textContent=`Transició a la ${seguent(sel)} (s)`;$('telements').textContent=`Els elements a «${nomE(sel)}»`;
+ let ant=0;$('gr').innerHTML=EL.map((x,i)=>(x.d!=ant?(ant=x.d,`<h3>${esc(x.disp)}</h3>`):'')+targeta(x,i)).join('')||'<p class="dim">L’EVO no té cap element. Afegeix-los amb la prova del descodificador.</p>'}
+function pintaEscenes(){
+ $('fases').innerHTML=ESC.slice(0,n).map((x,i)=>`<button data-s="${i+1}" aria-pressed="${i+1==sel}">${x.nom?esc(`${i+1}. ${x.nom}`):i+1}</button>`).join('');
+ const t=ESC.slice(0,n).reduce((a,x)=>a+x.d+x.t,0);$('total').textContent=`El cicle dura ${t>=600?`${Math.floor(t/600)} min ${seg(t%600)} s`:seg(t)+' s'}.`}
+
+// El color es mostra sempre amb el component més alt a 255: la foscor és cosa de la intensitat.
+const ple=c=>{const m=Math.max(...c);return m?c.map(v=>Math.round(v*255/m)):null},teColor=x=>[...'RGB'].every(t=>x.at.includes(t)),teI=x=>'I'in x.v;
+const hex=x=>'#'+(ple([...'RGB'].map(t=>x.v[t]))||[255,255,255]).map(v=>v.toString(16).padStart(2,'0')).join(''),pc=v=>Math.round(v*100/255);
+function targeta(x,i){
+ const sol=[...new Set(x.at)].filter(t=>t!='I'&&!(teColor(x)&&'RGB'.includes(t))),nom=esc(x.nom||'Element '+x.e);
+ return`<div class="g" data-i="${i}"><div class="cap"><b>${nom}</b>${teColor(x)?`<input type="color" value="${hex(x)}" aria-label="Color de ${nom}">`:''}</div>`
+ +(teI(x)?`<label class="at"><span>Intensitat</span><input type="range" max="100" value="${pc(x.v.I)}" data-a="I"><output>${pc(x.v.I)} %</output></label>`:'')
+ +sol.map(t=>`<label class="at"><span>${NOMA[t]||t}</span><input type="range" max="255" value="${x.v[t]}" data-a="${t}"><output>${x.v[t]}</output></label>`).join('')
+ +`<div class="tr"><label>Transició a la ${seguent(sel)}<select data-t="corba">${CORBES.map((c,k)=>`<option value="${k}"${k==x.tr.corba?' selected':''}>${c}</option>`).join('')}</select></label>`
+ +(x.tr.corba==1?`<label class="at"><span>Moment</span><input type="range" max="100" value="${x.tr.fi}" data-t="salt"><output>${x.tr.fi} %</output></label>`
+ :`<label class="at"><span>Inici</span><input type="range" max="100" value="${x.tr.inici}" data-t="inici"><output>${x.tr.inici} %</output></label><label class="at"><span>Final</span><input type="range" max="100" value="${x.tr.fi}" data-t="fi"><output>${x.tr.fi} %</output></label>`)+'</div></div>'}
+
+// En arrossegar, un sol missatge a l'aire per element: quan torna, s'envia l'últim valor de cada cosa.
+async function mou(x,at){
+ x.pend={...x.pend,...at};if(x.vol)return;x.vol=1;
+ try{while(x.pend){const p=x.pend,k=`${x.d}|${x.e}|${x.s}`;x.pend=null;
+  const{tr,...v}=p;
+  if(Object.keys(v).length)await mana(82,k+Object.entries(v).map(([t,y])=>`|${t}:${y}`).join(''),k+'|');
+  if(tr)await mana(83,`${k}|${tr.corba}|${tr.inici}|${tr.fi}`,k+'|')}
+ }catch(e){x.pend=null;msg(e.message,1)}finally{x.vol=0}}
+$('gr').oninput=ev=>{const t=ev.target,x=EL[t.closest('[data-i]')?.dataset.i];if(!x)return;
+ if(t.type=='color'){const c=ple([1,3,5].map(p=>parseInt(t.value.slice(p,p+2),16)));if(!c){msg('El negre no és un color: per apagar-lo, baixa la intensitat.',1);return}
+  msg('');const v={R:c[0],G:c[1],B:c[2]};Object.assign(x.v,v);mou(x,v);return}
+ if(t.dataset.a){const a=t.dataset.a,v=a=='I'?Math.round(t.value*255/100):+t.value;x.v[a]=v;t.nextElementSibling.textContent=a=='I'?t.value+' %':v;mou(x,{[a]:v});return}
+ const k=t.dataset.t,tr=x.tr,v=+t.value;if(!k)return;
+ if(k=='corba'){x.tr=v==1?{corba:1,inici:tr.fi==100&&tr.inici==0?50:tr.fi,fi:tr.fi==100&&tr.inici==0?50:tr.fi}:{corba:v,inici:tr.corba==1?0:tr.inici,fi:tr.corba==1?100:tr.fi}}
+ else if(k=='salt')x.tr={corba:1,inici:v,fi:v};
+ else{x.tr={...tr,[k]:v};if(k=='inici'&&v>tr.fi)x.tr.fi=v;if(k=='fi'&&v<tr.inici)x.tr.inici=v}
+ const g=t.closest('.g');if(k=='corba'){const i=g.dataset.i;g.outerHTML=targeta(x,i);$('gr').querySelector(`[data-i="${i}"] select`).focus()}
+ else for(const r of g.querySelectorAll('.tr input')){const y=r.dataset.t=='inici'?x.tr.inici:x.tr.fi;r.value=y;r.nextElementSibling.textContent=y+' %'}
+ mou(x,{tr:x.tr})};
+
+// En canviar d'escena, primer han d'arribar els canvis pendents de l'anterior: tots van per la mateixa cua.
+const ensenya=prova(async s=>{while(EL.some(x=>x.vol))await new Promise(r=>setTimeout(r,20));await mana(85,s,s+'');sel=s;posaEstat('aturat');pintaEscenes();await llegeixEscena();msg(`Es veu «${nomE(s)}».`)});
+$('fases').onclick=ev=>{const s=+ev.target.dataset.s;if(s)ensenya(s)};
+$('nombre').onchange=prova(async()=>{const k=+$('nombre').value;try{await mana(84,'0|'+k,'0|')}catch(e){$('nombre').value=n;throw e}posaEstat('aturat');await llegeixEscenes();await mana(85,sel);await llegeixEscena();msg(k+(k>1?' escenes.':' escena.')+' Les durades i les dades de les altres es conserven.')});
+$('nom').oninput=ev=>{const c=talla($('nom').value,24);if(c!=$('nom').value&&!ev.isComposing)$('nom').value=c};
+const desaEscena=prova(async()=>{const s=sel,x=ESC[s-1],d=Math.round(parseFloat($('durada').value)*10),t=Math.round(parseFloat($('trans').value)*10);
+ try{if(!(d>=1&&t>=1))throw Error(ERR.durada);const r=(await mana(84,`${s}|${talla($('nom').value,24).trim()}|${d}|${t}`,s+'|')).split('|');ESC[s-1]={nom:r[1],d:+r[2],t:+r[3]};pintaEscenes();$('telements').textContent=`Els elements a «${nomE(sel)}»`;msg('Escena desada.')}
+ catch(e){if(s==sel){$('durada').value=x.d/10;$('trans').value=x.t/10}throw e}});
+$('nom').onchange=$('durada').onchange=$('trans').onchange=desaEscena;
+
+function posaEstat(e){estat=e;$('engega').disabled=e!='aturat';$('pausa').disabled=$('atura').disabled=e=='aturat';$('pausa').textContent=e=='pausa'?'Continua':'Pausa';if(e=='aturat'){$('fase').textContent='Aturat';$('barra').value=0}}
+$('engega').onclick=prova(async()=>{if(n<2)throw Error('Amb una sola escena no hi ha cicle.');await posaV(50,1);await posaV(13,0);if(await posaV(12,1)!=1)throw Error('L’EVO no ha engegat el cicle.');posaEstat('marxa');msg('')});
+$('pausa').onclick=prova(async()=>{const p=estat!='pausa';await posaV(13,p?1:0);posaEstat(p?'pausa':'marxa')});
+$('atura').onclick=()=>ensenya(sel);
+let mirant=false;
+setInterval(async()=>{if(mirant||estat=='aturat'||!wr||document.hidden)return;mirant=true;
+ try{const f=+(await demana(10,'?')),t=+(await demana(14,'?')),tot=+(await demana(15,'?'));if(estat=='aturat')return;
+  if(!f){posaEstat('aturat');return}
+  const s=Math.ceil(f/2);$('fase').textContent=(estat=='pausa'?'En pausa. ':'')+(f%2?nomE(s):`Transició: ${nomE(s)} → ${nomE(seguent(s))}`)+` (${t} de ${tot.toLocaleString('ca')} s)`;$('barra').value=tot?Math.min(1,t/tot):0}
+ catch(e){}finally{mirant=false}},400);
+$('llegeix').onclick=prova(async()=>{msg('Llegint…');await llegeixTot();msg('Llegit de l’EVO.')});
+</script></body></html>
