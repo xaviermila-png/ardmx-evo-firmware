@@ -1,6 +1,6 @@
 # ARDMX EVO — firmware ESP32
 
-Versió actual: **v3.1** (`FIRMWARE_VERSION_TEXT`, resposta a V62 —
+Versió actual: **v3.2** (`FIRMWARE_VERSION_TEXT`, resposta a V62 —
 comprovable des de l'app un cop connectat, a Crèdits o Menú Principal).
 
 Equivalent funcional de l'[ARDMX4](https://github.com/xaviermila-png/ardmx4-firmware)
@@ -46,6 +46,17 @@ mitjançant el protocol `!Vxx=val$` (framework Virtuino).
   és fosc i apagat si ja fa la meitat de llum o més.
 - **No s'ha de fer servir en relés, motors ni màquines de fum.** El firmware no sap què hi ha
   connectat: és l'app qui no hi ha d'ensenyar el botó. Quan s'hi afegeixin, caldrà una altra prova.
+
+## El cicle (V88)
+
+- `V88=?` respon `estat|fase|temps_fase|temps_cicle|total|final`, en dècimes de segon. `V88=1`
+  engega o continua, `2` pausa i `0` atura. `V88=final|1` torna a començar i `V88=final|2` espera el
+  polsador. Repetir un missatge no canvia res. Detalls a `src/main.cpp`, secció «Cicle».
+- El final triat és el que mana en donar corrent. Si s'engega sense haver-lo triat, o amb una escena
+  fixa desada des de l'app v2, es desa «torna a començar».
+- Mentre es configura una escena (`V85`), el polsador no fa res. `V88=0` el torna a deixar a punt.
+- Reduir el nombre d'escenes (`V84=0|n`) ja no atura el cicle: si la fase on era ja no hi és, passa a
+  l'escena 1. Des de l'app v2 (`V18`) l'atura, com sempre.
 
 ## Instal·lar el firmware sense compilar
 

@@ -22,7 +22,8 @@ inline void delay(uint32_t ms) { rellotgeUs += ms * 1000ULL; }
 enum { LOW, HIGH, INPUT_PULLUP, OUTPUT, SERIAL_8N1 };
 inline void pinMode(int, int) {}
 inline void digitalWrite(int, int) {}
-inline int digitalRead(int) { return HIGH; }
+inline int polsador = HIGH;  // LOW = premut
+inline int digitalRead(int) { return polsador; }
 inline bool isDigit(char c) { return c >= '0' && c <= '9'; }
 inline bool isAlphaNumeric(char c) { return isDigit(c) || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'); }
 

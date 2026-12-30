@@ -2,8 +2,8 @@
 
     python proves/pc/prova.py
 
-Compila tres firmwares sencers (v2.2, la v3.0 d'abans de les 8 escenes i
-l'actual) amb el maquinari simulat de simulat/ i els compara. No toca cap placa.
+Compila quatre firmwares sencers (v2.2, la v3.0 d'abans de les 8 escenes, la
+v3.1 d'abans de V88 i l'actual) amb el maquinari simulat de simulat/ i els compara. No toca cap placa.
 """
 import os, pathlib, random, re, subprocess, sys, tempfile, traceback
 from concurrent.futures import ThreadPoolExecutor
@@ -11,7 +11,8 @@ from concurrent.futures import ThreadPoolExecutor
 AQUI = pathlib.Path(__file__).resolve().parent
 ARREL = AQUI.parent.parent
 OBRA = pathlib.Path(tempfile.gettempdir()) / 'ardmx_evo_prova_pc'
-VERSIONS = {'v22': 'ardmx-evo-v2.2', 'v30': '784314b', 'nova': None}
+VELLA = 'v31'
+VERSIONS = {'v22': 'ardmx-evo-v2.2', 'v30': '784314b', VELLA: '216a34d', 'nova': None}
 VS = r'C:\Program Files (x86)\Microsoft Visual Studio\2022\BuildTools\VC\Auxiliary\Build\vcvars64.bat'
 
 
@@ -26,7 +27,7 @@ def compila(nom):
     # MSVC no admet matrius de mida zero.
     codi = codi.decode('utf-8').replace('personalities[] = {};', 'personalities[1] = {};')
     (d / 'main.cpp').write_text(codi, encoding='utf-8')
-    defs = '/DNOVA' if nom == 'nova' else ''
+    defs = '/DNOVA' if nom in ('nova', VELLA) else ''
     bat = d / 'compila.bat'
     bat.write_text(f'@call "{VS}" >nul\n@cd /d "{d}"\n@cl /nologo /std:c++20 /O2 /EHsc /utf-8 /w /D_CRT_SECURE_NO_WARNINGS '
                    f'{defs} /DFIRMWARE=\\"main.cpp\\" /I"{AQUI / "simulat"}" /I"{d}" "{AQUI / "sim.cpp"}" /Fe:sim.exe\n')
@@ -353,7 +354,7 @@ def prova_missatges(p):
     mal = {q: e.v(q) for q, m in casos.items() if e.v(q) != 'ERROR|' + m}
     p.igual(mal, {}, f'{len(casos)} missatges dolents: ERROR|motiu')
     p.igual(tot(), a, 'I cap no ha canviat res')
-    p.igual(e.v('64=?'), '{"tipus":"ARDMX_EVO","firmware":"3.1.0","num_canals_max":510,"pin":false,"escenes_max":8,"dispositius_max":32}', 'V64 amb escenes_max i dispositius_max')
+    p.igual(e.v('64=?'), '{"tipus":"ARDMX_EVO","firmware":"3.2.0","num_canals_max":510,"pin":false,"escenes_max":8,"dispositius_max":32}', 'V64 amb escenes_max i dispositius_max')
     p.ok(e.v('84=2|' + 'à' * 20 + '|5|5').split('|')[1] == 'à' * 12, 'Nom d\'escena: 24 bytes, sense partir accents')
     e.v('84=0|4'); e.v('84=8|x|41000|900'); p.igual([e.v('84=0|8'), e.v('84=?')], ['ERROR|cicle', '0|4|8'], 'Afegir escenes que farien passar de 70 minuts es refusa')
     e.mata()
@@ -669,9 +670,196 @@ def prova_v87_dues(p):
     a.mata(); b.mata()
 
 
+def amb_cicle(p, nom, escenes=3, **k):
+    """Tres escenes de 2 s i transicions d'1 s, amb un llum a 10, 100 i 200."""
+    e = Evo('nova', p.d / nom, **k); e.v('11=7'); e.v('80=1|1|12|m|C'); e.v('81=1|1|L|I:1'); e.run()
+    for s in range(1, 9): e.v(f'84={s}||20|10'); e.v(f'82=1|1|{s}|I:{[10, 100, 200, 40, 50, 60, 70, 80][s - 1]}')
+    e.v(f'84=0|{escenes}'); e.run()
+    return e
+
+
+def prem(e, segons=.1):
+    e.o('pin 0'); e.run(segons); e.o('pin 1'); e.run(.02)
+
+
+def cicle(e):
+    r = e.v('88=?'); assert re.fullmatch(r'\d+(\|\d+){5}', r), r
+    return [int(x) for x in r.split('|')]
+
+
+def prova_v88(p):
+    e = amb_cicle(p, 'a')
+    p.igual([e.v('88=?'), e.val(1, 1)], ['0|0|0|0|90|0', [10]], 'Aturat, i el final encara no triat')
+    p.igual(e.v('88=1'), '1|1|0|0|90|1', 'V88=1 engega, i desa «Torna a començar» si no era triat')
+    e.run(2.5, 1000, 1000); a = cicle(e)
+    p.ok(a[:2] == [1, 2] and a[2] in (4, 5) and a[3] == a[2] + 20 and 50 < e.val(1, 1)[0] < 60, 'Als 2,5 s: transició de l\'1 a la 2, a mig camí', (a, e.val(1, 1)))
+    p.igual([e.v('88=1'), cicle(e)], ['|'.join(map(str, a)), a], 'Repetir V88=1 no torna a començar')
+    v = e.val(1, 1); q = e.v('88=2'); e.run(500, 20000, 20000)
+    p.igual([q[0], e.v('88=2'), e.val(1, 1)], ['2', q, v], 'En pausa: el valor i el temps no es mouen, i repetir V88=2 no canvia res')
+    r = e.v('88=1'); e.run(.3, 1000, 1000); b = cicle(e)
+    p.ok(r[0] == '1' and b[1] == 2 and b[2] - a[2] in (2, 3, 4), 'V88=1 en pausa continua on era', (a, r, b))
+    e.run(9, 1000, 1000); c = cicle(e); p.igual([c[0], c[1]], [1, 2], 'En acabar torna a començar')
+    r = e.v('88=0'); p.igual([r, e.v('88=0'), e.val(1, 1), e.v('88=2')], ['0|0|0|0|90|1', r, [10], r], 'V88=0 atura a l\'escena 1; repetir-lo, o fer pausa aturat, no canvia res')
+    e.run(30); p.igual([e.v('88=?'), e.val(1, 1)], [r, [10]], 'I continua aturat')
+    z = e.o('zona nvs3')
+    for m in ('88=1', '88=2', '88=1', '88=0'): e.v(m); e.run(4)
+    p.igual(e.o('zona nvs3'), z, 'Engegar, pausar i aturar no desa res si el final ja és triat')
+    p.igual([e.v(f'88={x}') for x in ('3', 'final|3', 'final|0', 'final', '', '1|1', 'x')], ['ERROR|ordre'] * 7, 'Una ordre dolenta es refusa'); p.igual(e.v('88=?'), r, 'I no canvia res')
+    e.fi(); e = Evo('nova', p.d / 'a'); e.run(2.5, 1000, 1000)
+    p.igual(cicle(e)[:2], [1, 2], 'L\'endemà, en tornar el corrent, el cicle s\'engega sol'); e.mata()
+    # fases: cada valor, comparat amb el DMX
+    e = amb_cicle(p, 'f'); e.v('88=1'); mal = []; ds = 0
+    for k in range(1, 180):
+        e.run(.1, 1000, 1000); s, f, tf, tc, tot, _ = cicle(e); d = e.val(1, 1)[0]
+        x = [10, 100, 200, 10]; i = (f - 1) // 2; bo = x[i] if f % 2 else x[i] + (x[i + 1] - x[i]) * tf / 10
+        if abs(tc - k % 90) > 1 and abs(tc - k % 90) < 89 or tc != (f - 1) // 2 * 30 + (f % 2 == 0) * 20 + tf or abs(d - bo) > 21: mal.append((k, f, tf, tc, d))
+    p.igual(mal, [], 'Durant 18 s, la fase i els temps que diu quadren amb el rellotge i amb el DMX'); e.mata()
+
+
+def prova_v88_polsador(p):
+    e = amb_cicle(p, 'a')
+    p.igual([e.v('88=final|2'), e.v('88=final|2')], ['3|0|0|0|90|2'] * 2, '«Espera el polsador» amb el cicle aturat: queda esperant, sense engegar')
+    e.run(20); p.igual(cicle(e)[0], 3, 'S\'espera el temps que calgui')
+    prem(e); a = cicle(e); e.run(9.2); p.igual([a[:2], e.v('88=?')], [[1, 1], '3|0|0|0|90|2'], 'El polsador l\'engega, fa una volta i torna a esperar')
+    prem(e); e.run(2.5); e.v('88=2'); a = e.v('88=?'); prem(e); prem(e); p.igual(e.v('88=?'), a, 'En pausa, el polsador no fa res')
+    e.v('88=1'); e.run(.2); p.igual(cicle(e)[:2], [1, 2], 'I continua on era')
+    p.igual(e.v('88=0'), '3|0|0|0|90|2', 'Aturar-lo deixa el polsador a punt'); e.run(3); prem(e); p.igual(cicle(e)[0], 1, 'I torna a engegar-lo')
+    e.v('88=0'); p.igual(e.v('88=1')[:3], '1|1', 'També s\'engega des de l\'app'); e.run(9.2); p.igual(cicle(e)[0], 3, 'I en acabar espera el polsador')
+    # mentre s'edita
+    e.v('85=2'); prem(e); prem(e); e.run(1); p.igual([e.v('88=?'), e.val(1, 1)], ['0|0|0|0|90|2', [100]], 'Editant una escena (V85), el polsador no fa res')
+    e.v('88=final|2'); prem(e); p.igual([cicle(e)[0], e.val(1, 1)], [0, [100]], 'Ni que es torni a triar el final')
+    e.v('88=final|1'); e.v('88=final|2'); prem(e); p.igual([cicle(e)[0], e.val(1, 1)], [0, [100]], 'Ni que es canviï i es torni a canviar')
+    e.o('pin 0'); r = e.v('88=0'); e.run(1); p.igual([r, e.v('88=?'), e.val(1, 1)], ['3|0|0|0|90|2'] * 2 + [[10]], 'V88=0 acaba l\'edició; si el polsador ja era premut, no compta')
+    e.o('pin 1'); e.run(.1); prem(e); p.igual(cicle(e)[0], 1, 'Quan es torna a prémer, sí')
+    e.v('88=0'); e.v('85=3'); e.fi(); e = Evo('nova', p.d / 'a'); e.run(5)
+    p.igual([e.v('88=?'), e.val(1, 1)], ['3|0|0|0|90|2', [10]], 'Tall de corrent editant: en tornar, espera el polsador'); prem(e); p.igual(cicle(e)[0], 1, 'I el polsador va')
+    # canviar el final en marxa i en pausa
+    e.run(2.5, 1000, 1000); a = cicle(e); b = [int(x) for x in e.v('88=final|1').split('|')]; p.igual([b[:5], b[5]], [a[:5], 1], 'Canviar el final en marxa no toca el cicle')
+    e.run(9); p.igual(cicle(e)[0], 1, 'Ara torna a començar'); e.v('88=2'); a = cicle(e); e.v('88=final|2'); p.igual(cicle(e)[:5], a[:5], 'Canviar-lo en pausa tampoc')
+    e.v('88=1'); e.run(10); p.igual(cicle(e)[0], 3, 'I en acabar espera el polsador'); e.v('88=final|1'); e.run(5); p.igual(e.v('88=?'), '0|0|0|0|90|1', 'De l\'espera a «Torna a començar»: aturat, no s\'engega sol'); e.mata()
+
+
+def prova_v88_fix(p):
+    # escena fixa desada des de l'app v2 i pessebre d'una sola escena
+    for mode, llum in ((3, 10), (4, 100), (5, 200)):
+        e = amb_cicle(p, f'm{mode}'); e.v(f'11={mode}'); e.run(1); a = [e.val(1, 1), cicle(e)[0]]; e.fi()
+        e = Evo('nova', p.d / f'm{mode}'); e.run(30); p.igual([a, e.val(1, 1), e.v('88=?')], [[[llum], 0], [llum], '0|0|0|0|90|0'], f'Escena {mode - 2} fixa des de l\'app v2: en donar corrent, l\'ensenya')
+        e.v('85=1'); e.run(3); e.v('88=0'); e.fi(); e = Evo('nova', p.d / f'm{mode}'); e.run(5); p.igual(e.val(1, 1), [llum], '    i configurar una escena des de l\'app no la fa perdre'); e.mata()
+    for abans in ('7', '1', '2'):
+        e = amb_cicle(p, 'u' + abans); e.v('11=' + abans); e.run(1); e.v('84=0|1'); e.run(3); p.igual([e.v('88=1'), e.v('88=final|1'), e.v('88=final|2')], ['ERROR|escenes'] * 3, f'Una sola escena (abans V11={abans}): no es pot engegar')
+        a = [e.val(1, 1), cicle(e)[1]]; e.fi(); e = Evo('nova', p.d / ('u' + abans)); e.run(30); p.igual([a, e.val(1, 1)], [[[10], 0], [10]], '    i en donar corrent la torna a ensenyar')
+        e.v('84=0|2'); e.v('88=1'); e.run(1); p.igual(cicle(e)[0], 1, '    i si s\'hi afegeix una escena, el cicle s\'engega'); e.fi()
+        e = Evo('nova', p.d / ('u' + abans)); e.run(1); p.igual(cicle(e)[0], 3 if abans == '2' else 1, '    i l\'endemà fa el que toca'); e.mata()
+    # igual que la v3.1 en donar corrent
+    vella = VELLA
+    for mode in range(1, 8):
+        for n in (1, 3):
+            r = []
+            for v in (vella, 'nova'):
+                e = Evo(v, p.d / f'{v}{mode}{n}'); e.v('80=1|1|12|m|C'); e.v('81=1|1|L|I:1')
+                for s in range(1, 5): e.v(f'84={s}||20|10'); e.v(f'82=1|1|{s}|I:{s * 40}')
+                e.v(f'84=0|{n}'); e.v(f'11={mode}'); e.fi(); e = Evo(v, p.d / f'{v}{mode}{n}'); x = []
+                for _ in range(120): e.run(.1, 1000, 1000); x += e.val(1, 1)
+                r.append((x, e.v('11=?'))); e.mata()
+            if r[0] != r[1]: p.igual(r[1], r[0], f'V11={mode}, {n} escenes'); return
+    p.ok(True, 'En donar corrent, amb els 7 modes i 1 o 3 escenes, fa el mateix que el firmware 3.1 (12 s de DMX)')
+
+
+def prova_v88_musica(p):
+    r = {}
+    for nom, versio, ordres in (('v2.2', 'v22', ['12=1', '13=1', '13=0', '12=0']), ('v2', 'nova', ['12=1', '13=1', '13=0', '12=0']), ('V88', 'nova', ['88=1', '88=2', '88=1', '88=0'])):
+        for ev in (0, 1):
+            e = Evo(versio, p.d / f'{nom}{ev}', MUSICA=1); e.v('11=7'); e.v('50=4'); e.v('00=3'); e.run(1); e.v('50=1'); e.run(1)
+            for f in range(8): e.v(f'{21 + f}={(f + 1) * 2}'); e.run()
+            if ev: e.v('77=0|1|2|5|0|0')
+            e.run(1); e.o('musica'); x = []
+            for m in ordres: e.v(m); e.run(3.5 if m == '12=1' or m == '88=1' else 1); x.append(e.o('musica').split())
+            r[nom, ev] = x; e.mata()
+    p.igual(r['V88', 0], [['toca3'], ['pausa'], ['segueix'], ['atura']], 'Música: engegar, pausar, continuar i aturar')
+    p.igual([r['V88', 0], r['V88', 1]], [r['v2', 0], r['v2', 1]], 'Les mateixes ordres que des de les pantalles v2, amb i sense events de so')
+    p.igual([r['V88', 0], r['V88', 1]], [r['v2.2', 0], r['v2.2', 1]], 'I que el firmware v2.2')
+    e = amb_cicle(p, 'm', MUSICA=1); e.v('50=4'); e.v('00=2'); e.run(1); e.o('musica'); e.v('88=1'); e.run(18.5)
+    p.igual(e.o('musica').split(), ['toca2'] * 3, 'A cada volta torna a començar la cançó')
+    for m in ('88=1', '88=1'): e.v(m)
+    e.v('88=2'); e.v('88=2'); e.v('88=0'); e.v('88=0'); p.igual(e.o('musica').split(), ['pausa', 'atura'], 'Repetir missatges no repeteix ordres a la música')
+    e.v('88=final|2'); e.run(1); e.o('musica'); prem(e); e.run(9.5); p.igual(e.o('musica').split(), ['toca2', 'atura'], 'Amb el polsador: sona una volta i calla'); e.mata()
+
+
+def prova_v88_canvis(p):
+    def a_fase(nom, f, final=1, escenes=8, pausa=False):
+        e = amb_cicle(p, nom, escenes); e.v(f'88=final|{final}'); e.v('88=1'); e.run((f - 1) // 2 * 3 + (2.4 if f % 2 == 0 else .5), 1000, 1000)
+        if pausa: e.v('88=2')
+        assert cicle(e)[1] == f, (f, cicle(e)); return e
+    mal = []
+    for final in (1, 2):
+        for pausa in (False, True):
+            for f in range(1, 17):
+                for n in (2, 3, 7):
+                    e = a_fase(f'{final}{pausa}{f}_{n}', f, final, 8, pausa); a = cicle(e); r = e.v(f'84=0|{n}'); b = cicle(e)
+                    bo = [2 if pausa else 1] + ([f, a[2]] if f <= n * 2 else [1, 0])
+                    if r != f'0|{n}|8' or b[:3] != bo or b[4] != n * 30: mal.append((final, pausa, f, n, a, b))
+                    if f > n * 2 and e.val(1, 1) != [10]: mal.append(('dmx', f, n))
+                    if pausa: e.v('88=1')
+                    e.run(n * 3 + 1, 1000, 1000); c = cicle(e)[0]
+                    if c != (3 if final == 2 else 1): mal.append(('penjat', final, pausa, f, n, c))
+                    e.mata()
+    p.igual(mal, [], 'Passar de 8 a 2, 3 o 7 escenes des de cada fase, en marxa i en pausa: segueix, o va a l\'escena 1 si la fase ja no hi és')
+    e = amb_cicle(p, 'mus', 3, MUSICA=1); e.v('50=4'); e.v('00=2'); e.run(1); e.v('88=1'); e.run(7); e.v('88=2'); e.run(60); e.o('musica'); e.v('84=0|2'); a = [e.o('musica').split(), cicle(e)[:3]]
+    e.run(5); e.v('88=1'); e.run(1, 1000, 1000); b = cicle(e); p.ok(a == [['toca2', 'pausa'], [2, 1, 0]] and b[:2] == [1, 1] and b[2] in (9, 10), 'El mateix després d\'una pausa llarga: espera a l\'escena 1 amb la música en pausa, i continua des del principi', (a, b)); e.mata()
+    e = a_fase('u', 5); e.v('84=0|1'); e.run(3); p.igual([cicle(e)[:2], e.val(1, 1)], [[0, 0], [10]], 'Reduir a una sola escena en marxa: s\'atura a l\'escena 1'); e.mata()
+    e = amb_cicle(p, 'v2', 4); e.v('50=1'); e.run(); e.v('12=1'); e.run(6.5); e.v('50=4'); e.v('18=2'); e.run(.1); p.igual([cicle(e)[0], e.v('84=?')], [0, '0|2|8'], 'Reduir-les des de l\'app v2 atura el cicle, com sempre'); e.mata()
+    # durades en marxa
+    mal = []
+    for pausa in (False, True):
+        for f, m in ((1, '84=1||2|10'), (2, '84=1||20|1'), (3, '84=2||1|10'), (4, '84=2||20|2')):
+            e = a_fase(f'd{pausa}{f}', f, 1, 3); e.run(.3, 1000, 1000)
+            if pausa: e.v('88=2')
+            e.v(m); x = cicle(e)
+            if pausa: e.v('88=1')
+            e.run(.1, 1000, 1000); y = cicle(e)
+            if x[1] != f or y[1] != f + 1 or y[2] > 2: mal.append((pausa, f, x, y))
+            e.mata()
+    p.igual(mal, [], 'Escurçar la fase actual per sota del temps que ja porta: passa a la següent, que dura sencera')
+    e = a_fase('l', 1, 1, 3); a = cicle(e); e.v('84=1||50|10'); b = cicle(e); e.run(4, 1000, 1000); c = cicle(e)
+    p.ok(b[:4] == a[:4] and b[4] == 120 and c[1] == 1, 'Allargar-la: segueix i no torna a començar', (a, b, c)); e.mata()
+
+
+def prova_v88_v2(p):
+    # amb les pantalles v2 (l'app de la Store), V88 entén el que fan i hi conviu
+    e = amb_cicle(p, 'a'); e.v('50=1'); e.v('12=1'); e.run(2.5, 1000, 1000); a = cicle(e); e.v('88=2'); e.run(1); b = [e.v('12=?'), e.v('13=?'), cicle(e)[0]]
+    p.igual([a[:2], a[5], b], [[1, 2], 0, ['1.00', '1.00', 2]], 'Engegat des de la v2: V88 el veu i el pausa, i la v2 veu la pausa')
+    e.v('13=0'); e.run(.1); p.igual(cicle(e)[:2], [1, 2], 'La v2 el continua'); e.v('13=1'); e.run(.1); e.v('88=1'); e.run(.1); p.igual([cicle(e)[0], e.v('13=?')], [1, '0.00'], 'V88 continua una pausa de la v2')
+    e.v('12=0'); e.run(.1); p.igual(cicle(e)[0], 0, 'La v2 l\'atura'); e.v('12=1'); e.run(.1); e.v('88=0'); e.run(1); p.igual([cicle(e)[0], e.v('12=?'), e.v('10=?')], [0, '0.00', '0.00'], 'V88 atura el que ha engegat la v2')
+    e.v('12=1'); e.run(2.5); a = cicle(e); e.v('88=final|2'); b = cicle(e); e.run(8); p.igual([b[:5], cicle(e)[0]], [a[:5], 3], 'Triar el polsador amb un cicle de la v2 en marxa: acaba la volta i espera')
+    e.v('11=7'); e.v('50=1'); e.run(.1); e.v('12=1'); e.run(1); p.igual([cicle(e)[0], e.v('10=?')], [1, '1.00'], 'Després, les pantalles v2 continuen anant'); e.v('12=0'); e.run(.1)
+    e.v('88=1'); e.run(.1); e.v('11=7'); e.run(.1); p.igual(cicle(e)[0], 0, 'Entrar a les pantalles v2 atura el cicle, com sempre'); e.mata()
+    e = amb_cicle(p, 'pin'); e.v('74=1234'); e.fi(); e = Evo('nova', p.d / 'pin'); p.igual([e.v('88=?'), e.v('88=1')], ['', ''], 'Amb PIN i sense haver-lo posat, V88 no respon'); e.v('73=1234'); p.igual(cicle(e)[0], 0, 'I no ha engegat res'); e.mata()
+
+
+def prova_v88_atzar(p):
+    mal, n = [], 0
+    for llavor in range(6):
+        r = random.Random(llavor); e = amb_cicle(p, f'z{llavor}', 4, LLAVOR=llavor)
+        for k in range(400):
+            m = r.choice(['88=1', '88=1', '88=2', '88=0', '88=final|1', '88=final|2', f'84=0|{r.randint(1, 8)}', f'85={r.randint(1, 3)}', f'84={r.randint(1, 8)}||{r.randint(1, 40)}|{r.randint(1, 40)}', 'prem', '', ''])
+            if m == 'prem': prem(e, .05)
+            elif m: e.v(m)
+            a = cicle(e); esc = int(e.v('84=?').split('|')[1])
+            if a[1] > esc * 2 or a[3] > a[4] or (a[0] in (1, 2)) != (a[1] > 0): mal.append((llavor, k, m, a))
+            if m.startswith('88') and esc > 1:
+                x = e.v(m); y = '|'.join(map(str, cicle(e)))
+                if x != y or cicle(e) != a: mal.append((llavor, k, 'repetir ' + m, a, x))
+            t = r.choice([.01, .3, 3]); e.run(t); b = cicle(e); n += 1
+            if a[0] == 2 and b != a: mal.append((llavor, k, 'pausa', a, b))
+            if a[0] in (0, 3) and b[0] != a[0]: mal.append((llavor, k, 'es mou sol', m, a, b))
+            if a[0] == 1 and t >= .3 and b == a: mal.append((llavor, k, 'penjat', m, a, b))
+        e.mata()
+    p.igual(mal[:4], [], f'{n} ordres a l\'atzar: mai es penja, ni s\'engega sol, ni diu una fase que no existeix, i repetir no canvia res')
+
+
 if __name__ == '__main__':
     OBRA.mkdir(exist_ok=True)
-    with ThreadPoolExecutor(3) as x: list(x.map(compila, VERSIONS))
+    with ThreadPoolExecutor(4) as x: list(x.map(compila, VERSIONS))
     tria = sys.argv[1:]
     proves = [f for n, f in list(globals().items()) if n.startswith('prova_') and (not tria or n[6:] in tria)]
 

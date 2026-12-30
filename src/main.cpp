@@ -95,6 +95,7 @@
              governa cada atribut. Vegeu la secció "Xarxa de dispositius".
     V83-V85  (v3) transicions dels elements, nombre, noms i durades de les
              escenes, i ensenyar una escena. Vegeu "Transicions i escenes".
+    V88      (v3.2) estat i control del cicle. Vegeu "Cicle".
     V77      consulta/assignació massiva d'UN event explícit (0-9) — un so
              puntual (advertise) i/o un canal forçat a un valor en un moment
              concret del cicle, vegeu la secció "Events". Mateix patró que
@@ -184,7 +185,7 @@ constexpr int MAX_NOM_ESCENA = 24;
 constexpr uint16_t DURADA_DEFECTE_DS = 50;      // dècimes de segon
 constexpr uint32_t MAX_CICLE_DS = 70UL * 600;   // 70 minuts
 
-const char *FIRMWARE_VERSION_TEXT = "ARDMX EVO v3.1";
+const char *FIRMWARE_VERSION_TEXT = "ARDMX EVO v3.2";
 
 // PIN de connexió — opcional (String buida = desactivat, comportament de
 // sempre). Quan n'hi ha un, cap V/T es contesta ni s'aplica (V64, V73, V75
@@ -202,7 +203,7 @@ String buildIdentifyJson() {
   // El número major decideix quines pantalles obre l'app: 2 = les de sempre,
   // 3 = les de la versió 3. Les apps fins a la 2.4.0 no miren aquest camp per
   // l'EVO i obren les de sempre, que amb aquest firmware continuen anant bé.
-  String json = "{\"tipus\":\"ARDMX_EVO\",\"firmware\":\"3.1.0\",";
+  String json = "{\"tipus\":\"ARDMX_EVO\",\"firmware\":\"3.2.0\",";
   json += "\"num_canals_max\":510,\"pin\":";
   json += (storedPin.length() > 0) ? "true" : "false";
   json += ",\"escenes_max\":" + String(MAX_ESCENES);
@@ -1857,9 +1858,28 @@ void aplicaMode() {
 
 // Canvia el nombre d'escenes actives sense tocar ni les durades ni les dades
 // de cap escena. false si el cicle passaria de 70 minuts.
-bool canviaNombreEscenes(int nombre) {
+//
+// continua: si se'n treuen amb el cicle en marxa (o en pausa), no s'atura. Si
+// la fase on era ja no hi és, passa a l'escena 1.
+bool canviaNombreEscenes(int nombre, bool continua = false) {
   if (nombre == NumeroEscenes) return true;
   if (cicleMassaLlarg(duradaCicleDs(nombre))) return false;
+  if (continua && nombre > 1 && nombre < NumeroEscenes && cicleEnMarxa()) {
+    Parametres.NumeroEscenes = NumeroEscenes = nombre;
+    Parametres.EscenaActiva = 1;
+    markParamsDirty();
+    V[18] = escenesPerAppV2();
+    mostraTemps();
+    V[35] = 0;
+    V[9] = EscenaActiva = 1;
+    if (EstatActual >= nombre * 2) {
+      const bool enPausa = EstatPlay == "Pausa";
+      NouCicle();
+      if (enPausa) PausarReproduccio();
+    }
+    RecuperarValorsCanals();
+    return true;
+  }
   PararReproduccio();
   Parametres.EscenaActiva = 1;
   Parametres.NumeroEscenes = nombre;
@@ -2753,7 +2773,9 @@ void handleEstatElement(const String &rawInput) {
 //                                     2 lent al principi, 3 lent al final
 //   V84=?                          -> "0|nombre|màxim" d'escenes
 //   V84=0|nombre                   -> canvia el nombre. No toca les durades ni
-//                                     cap escena, i atura el cicle
+//                                     cap escena. Si n'hi ha menys, el cicle
+//                                     continua; si n'hi ha més, s'atura (o
+//                                     torna a començar, en Automàtic)
 //   V84=escena                     -> "escena|nom|durada|transició"
 //   V84=escena|nom|durada|transició-> canvia. Dècimes de segon, mínim 1; el
 //                                     cicle no pot passar de 70 minuts
@@ -2808,6 +2830,14 @@ void handleTransicio(const String &rawInput) {
   replyText(83, reply.c_str());
 }
 
+// Després de canviar durades: si la fase actual ja ha passat del temps nou,
+// s'acaba ara. Sense això, el temps que sobra es menjaria les següents.
+void faseEscurcada() {
+  if (!cicleEnMarxa() || tempsActualEstat <= duradaFaseUs(EstatActual)) return;
+  tempsActualEstat = duradaFaseUs(EstatActual);
+  iniciFase = (EstatPlay == "Pausa" ? pausaCicleInici : (uint64_t)esp_timer_get_time()) - tempsActualEstat;
+}
+
 void responNombreEscenes() {
   const String reply = "0|" + String(NumeroEscenes) + "|" + String(MAX_ESCENES);
   replyText(84, reply.c_str());
@@ -2833,7 +2863,7 @@ void handleEscena(const String &rawInput) {
         replyError(84, "nombre");
         return;
       }
-      if (!canviaNombreEscenes(nombre)) {
+      if (!canviaNombreEscenes(nombre, true)) {
         replyError(84, "cicle");
         return;
       }
@@ -2865,6 +2895,7 @@ void handleEscena(const String &rawInput) {
     }
     Parametres.durades[fase] = durada;
     Parametres.durades[fase + 1] = transicio;
+    faseEscurcada();
     markParamsDirty();
     memset(nomsEscena[escena - 1], 0, sizeof(nomsEscena[0]));
     sanitizeText(camps[1], MAX_NOM_ESCENA).toCharArray(nomsEscena[escena - 1], MAX_NOM_ESCENA + 1);
@@ -2878,6 +2909,10 @@ void handleEscena(const String &rawInput) {
   replyText(84, reply.c_str());
 }
 
+// S'està configurant una escena (V85): el polsador no fa res fins que s'engega
+// el cicle o es torna a l'espera amb V88=0.
+bool editantEscena = false;
+
 void handleMostraEscena(const String &rawInput) {
   const int escena = llegirEnter(rawInput);
   if (escena < 1 || escena > NumeroEscenes) {
@@ -2887,12 +2922,140 @@ void handleMostraEscena(const String &rawInput) {
   // V[11] i EstatSelector alhora, i Parametres.EstatSelector no: si no, loop()
   // hi veuria un canvi de mode i el desaria.
   V[11] = EstatSelector = 7;
+  editantEscena = true;
   PararReproduccio();
   V[35] = 0;
   V[9] = EscenaActiva = escena;
   aplicarSelector((escena - 1) * 2);
   RecuperarValorsCanals();
   replyText(85, String(escena).c_str());
+}
+
+// ---------------------------------------------------------------------------
+// Cicle (v3.2): protocol
+//
+//   V88=?        -> "estat|fase|temps_fase|temps_cicle|total|final", en dècimes
+//                   de segon.
+//                   estat = 0 aturat, 1 engegat, 2 en pausa, 3 esperant el
+//                           polsador
+//                   fase  = 1 escena 1, 2 transició de l'1 a la 2, 3 escena 2...
+//                           0 si no està en marxa
+//                   final = 1 torna a començar, 2 espera el polsador, 0 no triat
+//   V88=1        -> engega des del principi, o continua si és en pausa. Si el
+//                   final no era triat, es desa l'1: en tornar el corrent, el
+//                   cicle s'engega sol
+//   V88=2        -> pausa
+//   V88=0        -> atura i torna a l'escena 1. Si el final és 2, el polsador
+//                   queda a punt, també si s'estava configurant una escena
+//   V88=final|n  -> tria el final (1 o 2) i el desa. No engega ni atura res
+//
+// Tots responen l'estat que ha quedat; repetir-ne un no canvia res. Amb una
+// sola escena no hi ha cicle: "ERROR|escenes".
+//
+// El final és el mode desat (V11: 1 automàtic, 2 polsador), i és el que mana en
+// donar corrent. V11 i EstatSelector diuen què fa ara, i aquí es canvien alhora:
+// si no, loop() hi veuria un canvi de mode, aturaria el cicle i el desaria.
+// ---------------------------------------------------------------------------
+int finalCicle() {
+  const int mode = Parametres.EstatSelector;
+  return mode == 1 || mode == 2 ? mode : 0;
+}
+
+bool cicleGirant() { return (EstatSelector == 1 && NumeroEscenes > 1) || cicloEnCurso; }
+
+void posaModeAra(int mode) {
+  V[11] = EstatSelector = mode;
+  editantEscena = false;
+  // Si el polsador ja està premut, no compta: cal que es torni a prémer.
+  triggerAnterior = digitalRead(TRIGGER_PIN);
+}
+
+void desaFinal(int mode) {
+  if (Parametres.EstatSelector == mode) return;
+  Parametres.EstatSelector = mode;
+  markParamsDirty();
+}
+
+void responCicle() {
+  const bool girant = cicleGirant();
+  const int estat = girant ? (EstatPlay == "Pausa" ? 2 : 1) : EstatSelector == 2 ? 3 : 0;
+  uint32_t fase = 0, cicle = 0;
+  if (girant) {
+    fase = min(tempsActualEstat, duradaFaseUs(EstatActual)) / 100000ULL;
+    cicle = fase;
+    for (int f = 0; f < EstatActual; f++) cicle += Parametres.durades[f];
+  }
+  const String reply = String(estat) + "|" + String(girant ? EstatActual + 1 : 0) + "|" +
+                       String((int)fase) + "|" + String((int)cicle) + "|" +
+                       String((int)duradaCicleDs(NumeroEscenes)) + "|" + String(finalCicle());
+  replyText(88, reply.c_str());
+}
+
+void engegaCicle() {
+  if (cicleGirant()) {
+    if (EstatPlay != "Pausa") return;
+    V[13] = 0;
+    ContinuarReproduccio();
+    return;
+  }
+  if (finalCicle() == 0) desaFinal(1);
+  posaModeAra(finalCicle());
+  V[12] = V[13] = 0;
+  V[35] = 0;
+  EstatPlay = "Play";
+  cicloEnCurso = EstatSelector == 2;
+  NouCicle();
+}
+
+void pausaCicle() {
+  if (!cicleGirant() || EstatPlay == "Pausa") return;
+  if (EstatSelector == 7) V[13] = 1;  // engegat des de les pantalles v2
+  PausarReproduccio();
+}
+
+void aturaCicle() {
+  const bool girant = cicleGirant();
+  if (!girant && !(editantEscena && finalCicle() == 2)) return;
+  if (girant) PararReproduccio();
+  posaModeAra(finalCicle() == 2 ? 2 : 7);
+  aplicarSelector(0);
+  V[35] = 0;
+  V[9] = EscenaActiva = 1;
+  RecuperarValorsCanals();
+}
+
+void triaFinal(int mode) {
+  desaFinal(mode);
+  if (cicleGirant()) {
+    if (EstatSelector == mode) return;
+    posaModeAra(mode);
+    cicloEnCurso = mode == 2;
+    V[12] = V[13] = 0;  // ja no el porten les pantalles v2
+  } else if (mode == 2 && EstatSelector != 2 && !editantEscena) {
+    posaModeAra(2);
+    aplicarSelector(0);
+  } else if (mode == 1 && EstatSelector == 2) {
+    posaModeAra(7);
+  }
+}
+
+void handleCicle(const String &rawInput) {
+  if (rawInput == "0") {
+    aturaCicle();
+  } else if (rawInput == "2") {
+    pausaCicle();
+  } else if (rawInput == "1" || rawInput == "final|1" || rawInput == "final|2") {
+    if (NumeroEscenes < 2) {
+      replyError(88, "escenes");
+      return;
+    }
+    if (rawInput == "1") engegaCicle();
+    else triaFinal(rawInput == "final|1" ? 1 : 2);
+  } else {
+    replyError(88, "ordre");
+    return;
+  }
+  responCicle();
 }
 
 // ---------------------------------------------------------------------------
@@ -3104,6 +3267,9 @@ void handleRequest(int index) {
     case 84:
       responNombreEscenes();
       break;
+    case 88:
+      responCicle();
+      break;
     case 68:
       replyText(68, pessebeName.c_str());
       break;
@@ -3170,6 +3336,8 @@ void processFrame(const String &body) {
     handleMostraEscena(rhs);
   } else if (index == 87) {
     handleProva(rhs);
+  } else if (index == 88) {
+    handleCicle(rhs);
   } else if (index == 89) {
     handleTrosEscena(rhs);
   } else if (index == 77) {
@@ -3326,6 +3494,7 @@ void loop() {
   // Detectar canvi de selector principal (V11)
   if (V[11] != EstatSelector) {
     Parametres.EstatSelector = EstatSelector = (int)V[11];
+    editantEscena = false;
     V[10] = 0;
 
     PararReproduccio();
@@ -3338,7 +3507,7 @@ void loop() {
     V[11] = 3;
   }
 
-  if (EstatSelector == 1 && NumeroEscenes != 1) {
+  if (EstatSelector == 1 && NumeroEscenes != 1 && EstatPlay != "Pausa") {
     AvancarCicleSiCal();
   }
 
@@ -3351,7 +3520,7 @@ void loop() {
     }
     triggerAnterior = triggerActual;
 
-    if (cicloEnCurso) {
+    if (cicloEnCurso && EstatPlay != "Pausa") {
       AvancarCicleSiCal();
     }
   }
