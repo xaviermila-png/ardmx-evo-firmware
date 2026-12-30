@@ -42,6 +42,7 @@ class String {
   char operator[](unsigned i) const { return charAt(i); }
   const char *c_str() const { return s.c_str(); }
   int indexOf(char c, int des = 0) const { auto p = s.find(c, des); return p == s.npos ? -1 : (int)p; }
+  bool startsWith(const char *p) const { return s.rfind(p, 0) == 0; }
   String substring(int a) const { return a >= (int)s.size() ? String() : String(s.substr(a)); }
   String substring(int a, int b) const { return a >= (int)s.size() ? String() : String(s.substr(a, b - a)); }
   long toInt() const { return atol(s.c_str()); }

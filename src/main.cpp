@@ -95,7 +95,8 @@
              governa cada atribut. Vegeu la secció "Xarxa de dispositius".
     V83-V85  (v3) transicions dels elements, nombre, noms i durades de les
              escenes, i ensenyar una escena. Vegeu "Transicions i escenes".
-    V88      (v3.2) estat i control del cicle. Vegeu "Cicle".
+    V88      (v3.2) què fa el pessebre, i estat i control del cicle. Vegeu "Què
+             fa el pessebre i cicle".
     V77      consulta/assignació massiva d'UN event explícit (0-9) — un so
              puntual (advertise) i/o un canal forçat a un valor en un moment
              concret del cicle, vegeu la secció "Events". Mateix patró que
@@ -427,6 +428,9 @@ constexpr uint32_t INTERVAL_TRANSICIO_US = 10000;
 int EstatActual = 0;    // fase del cicle: parell = escena fixa, senar = transició
 int estatMostrat = 0;   // fase que es veu quan no hi ha cap cicle en marxa
 float tempsMostrat[FASES_V2];  // temps acumulats (s) que l'app v2 veu a V21-V28
+
+bool editantEscena = false;  // es configura una escena (V85): el polsador no fa res
+bool modeTriat = false;      // l'app v2 ha triat el mode que ja s'estava fent
 
 uint64_t pausaCicleInici = 0;  // per descomptar la pausa dels rellotges del cicle en reprendre
 
@@ -795,6 +799,8 @@ void enviarCanalEscena(int i, int escenaIndex) {
     return;
   }
   if (canalForcatPerEvent[i] != -1) return;
+  // Amb una escena fixa es veu aquella, sigui quina sigui l'activa a l'app v2.
+  if (EstatSelector >= 3 && EstatSelector <= 6) escenaIndex = estatMostrat / 2;
   valorActual[i] = valorFinal(i, escenaIndex);
 }
 
@@ -1720,6 +1726,7 @@ void IniciarReproduccio() {
   EstatPlay = "Play";
   V[13] = 0;
   cicloEnCurso = true;
+  editantEscena = false;
   NouCicle();
 }
 
@@ -1829,8 +1836,62 @@ void InicialitzarPrograma() {
   V[42] = 0;
 }
 
+// ---------------------------------------------------------------------------
+// El mode desat (Parametres.EstatSelector) és el que mana en donar corrent:
+//   1 automàtic, 2 polsador, 3-6 escena 1-4 fixa, 7 no triat (tots com a la v2)
+//   8-11 escena 5-8 fixa (v3). L'app v2 no els coneix: V11 li diu 7.
+// V11 i EstatSelector diuen què fa ara. Quan no els canvia l'app v2 es posen
+// alhora: si no, loop() hi veuria un canvi de mode, i el desaria.
+// ---------------------------------------------------------------------------
+int modeEscenaFixa(int escena) { return escena <= ESCENES_V2 ? escena + 2 : escena + 3; }
+
+int escenaFixa() {
+  const int mode = Parametres.EstatSelector;
+  if (mode >= 3 && mode <= 6) return mode - 2;
+  return mode >= 8 && mode <= MAX_ESCENES + 3 ? mode - 3 : 0;
+}
+
+int finalDesat() {
+  const int mode = Parametres.EstatSelector;
+  return mode == 1 || mode == 2 ? mode : escenaFixa() ? 3 : 0;
+}
+
+bool cicleGirant() { return (EstatSelector == 1 && NumeroEscenes > 1) || cicloEnCurso; }
+
+void posaModeAra(int mode) {
+  V[11] = EstatSelector = mode;
+  editantEscena = modeTriat = false;
+  // Si el polsador ja està premut, no compta: cal que es torni a prémer.
+  triggerAnterior = digitalRead(TRIGGER_PIN);
+}
+
+void desaMode(int mode) {
+  if (Parametres.EstatSelector == mode) return;
+  Parametres.EstatSelector = mode;
+  markParamsDirty();
+}
+
+void mostraEscena1(int mode) {
+  posaModeAra(mode);
+  V[35] = 0;
+  V[9] = EscenaActiva = 1;
+  aplicarSelector(0);
+  RecuperarValorsCanals();
+}
+
+void mostraEscenaFixa() {
+  const int escena = escenaFixa();
+  posaModeAra(escena <= ESCENES_V2 ? modeEscenaFixa(escena) : 7);
+  V[35] = 0;
+  V[9] = EscenaActiva = escena <= ESCENES_V2 ? 1 : escena;
+  aplicarSelector((escena - 1) * 2);
+  RecuperarValorsCanals();
+}
+
 // Posa en marxa el mode de V11.
 void aplicaMode() {
+  // Amb una sola escena no hi ha cicle: s'ensenya, i el que hi ha desat queda.
+  if (EstatSelector == 1 && NumeroEscenes == 1) V[11] = EstatSelector = 3;
   switch (EstatSelector) {
     case 1:
       NouCicle();
@@ -1864,6 +1925,7 @@ void aplicaMode() {
 bool canviaNombreEscenes(int nombre, bool continua = false) {
   if (nombre == NumeroEscenes) return true;
   if (cicleMassaLlarg(duradaCicleDs(nombre))) return false;
+  if (escenaFixa() > nombre) desaMode(modeEscenaFixa(1));
   if (continua && nombre > 1 && nombre < NumeroEscenes && cicleEnMarxa()) {
     Parametres.NumeroEscenes = NumeroEscenes = nombre;
     Parametres.EscenaActiva = 1;
@@ -1885,7 +1947,8 @@ bool canviaNombreEscenes(int nombre, bool continua = false) {
   Parametres.NumeroEscenes = nombre;
   markParamsDirty();
   InicialitzarPrograma();
-  aplicaMode();
+  if (finalDesat() == 3 && !cicleEnMarxa() && !editantEscena) mostraEscenaFixa();
+  else aplicaMode();
   return true;
 }
 
@@ -1965,6 +2028,7 @@ void performFactoryReset() {
   const int32_t mode = Parametres.EstatSelector;
   parametresPerDefecte();
   Parametres.EstatSelector = mode;
+  if (escenaFixa() > Parametres.NumeroEscenes) Parametres.EstatSelector = modeEscenaFixa(1);
   memset(nomsEscena, 0, sizeof(nomsEscena));
 
   for (int i = 0; i < CHANNEL_BUFFER_SIZE; i++) {
@@ -2340,7 +2404,8 @@ void marcaCanalsPendents(int primer0, int quants) {
 // marxa es refresca sempre: l'escena pot ser la que surt, encara que no sigui
 // l'activa a l'app.
 void mostraCanalsCanviats(int primer0, int quants, int escena) {
-  if (escena == 0 || escena == EscenaActiva || cicleEnMarxa()) {
+  const bool fixa = EstatSelector >= 3 && EstatSelector <= 6;
+  if (escena == 0 || fixa || escena == EscenaActiva || cicleEnMarxa()) {
     for (int i = primer0; i < primer0 + quants; i++) enviarCanalEscena(i, EscenaActiva - 1);
   }
   // Refresca V[1-3]: si no, Escenes() hi veuria un slider mogut i tornaria a
@@ -2909,10 +2974,6 @@ void handleEscena(const String &rawInput) {
   replyText(84, reply.c_str());
 }
 
-// S'està configurant una escena (V85): el polsador no fa res fins que s'engega
-// el cicle o es torna a l'espera amb V88=0.
-bool editantEscena = false;
-
 void handleMostraEscena(const String &rawInput) {
   const int escena = llegirEnter(rawInput);
   if (escena < 1 || escena > NumeroEscenes) {
@@ -2923,6 +2984,7 @@ void handleMostraEscena(const String &rawInput) {
   // hi veuria un canvi de mode i el desaria.
   V[11] = EstatSelector = 7;
   editantEscena = true;
+  modeTriat = false;
   PararReproduccio();
   V[35] = 0;
   V[9] = EscenaActiva = escena;
@@ -2932,50 +2994,36 @@ void handleMostraEscena(const String &rawInput) {
 }
 
 // ---------------------------------------------------------------------------
-// Cicle (v3.2): protocol
+// Què fa el pessebre i cicle (v3.2): protocol
 //
-//   V88=?        -> "estat|fase|temps_fase|temps_cicle|total|final", en dècimes
-//                   de segon.
-//                   estat = 0 aturat, 1 engegat, 2 en pausa, 3 esperant el
-//                           polsador
-//                   fase  = 1 escena 1, 2 transició de l'1 a la 2, 3 escena 2...
-//                           0 si no està en marxa
-//                   final = 1 torna a començar, 2 espera el polsador, 0 no triat
-//   V88=1        -> engega des del principi, o continua si és en pausa. Si el
-//                   final no era triat, es desa l'1: en tornar el corrent, el
-//                   cicle s'engega sol
-//   V88=2        -> pausa
-//   V88=0        -> atura i torna a l'escena 1. Si el final és 2, el polsador
-//                   queda a punt, també si s'estava configurant una escena
-//   V88=final|n  -> tria el final (1 o 2) i el desa. No engega ni atura res
+//   V88=?               -> "estat|fase|temps_fase|temps_cicle|total|final|
+//                          escena_fixa|configurant", amb els temps en dècimes
+//       estat       = 0 aturat (o ensenyant una escena), 1 cicle engegat, 2 en
+//                     pausa, 3 esperant el polsador
+//       fase        = 1 escena 1, 2 transició de l'1 a la 2, 3 escena 2... 0 si
+//                     el cicle no està en marxa
+//       final       = el que hi ha desat: 1 cicle automàtic, 2 cicle amb
+//                     polsador, 3 escena fixa, 0 no triat
+//       escena_fixa = l'escena, si el final és 3; si no, 0
+//       configurant = l'escena que es configura (V85), o 0
+//   V88=final|1         -> cicle automàtic
+//   V88=final|2         -> cicle amb polsador
+//   V88=final|3|escena  -> escena fixa: atura el cicle i l'ensenya
+//                          Es desa, i és el que fa en donar corrent. L'1 i el 2
+//                          no engeguen ni aturen res
+//   V88=1               -> engega des del principi, o continua si és en pausa.
+//                          Amb una escena fixa és una prova: no desa res. Si no
+//                          hi havia res triat, desa "cicle automàtic"
+//   V88=2               -> pausa
+//   V88=0               -> atura el cicle: escena fixa si n'hi ha, si no la 1.
+//                          Amb el final 2, el polsador queda a punt
+//   V88=desat           -> surt de configurar i fa el que hi ha desat. Si l'app
+//                          es desconnecta mentre es configura i passen 5 minuts
+//                          sense que ningú es connecti, es fa sol
 //
 // Tots responen l'estat que ha quedat; repetir-ne un no canvia res. Amb una
 // sola escena no hi ha cicle: "ERROR|escenes".
-//
-// El final és el mode desat (V11: 1 automàtic, 2 polsador), i és el que mana en
-// donar corrent. V11 i EstatSelector diuen què fa ara, i aquí es canvien alhora:
-// si no, loop() hi veuria un canvi de mode, aturaria el cicle i el desaria.
 // ---------------------------------------------------------------------------
-int finalCicle() {
-  const int mode = Parametres.EstatSelector;
-  return mode == 1 || mode == 2 ? mode : 0;
-}
-
-bool cicleGirant() { return (EstatSelector == 1 && NumeroEscenes > 1) || cicloEnCurso; }
-
-void posaModeAra(int mode) {
-  V[11] = EstatSelector = mode;
-  editantEscena = false;
-  // Si el polsador ja està premut, no compta: cal que es torni a prémer.
-  triggerAnterior = digitalRead(TRIGGER_PIN);
-}
-
-void desaFinal(int mode) {
-  if (Parametres.EstatSelector == mode) return;
-  Parametres.EstatSelector = mode;
-  markParamsDirty();
-}
-
 void responCicle() {
   const bool girant = cicleGirant();
   const int estat = girant ? (EstatPlay == "Pausa" ? 2 : 1) : EstatSelector == 2 ? 3 : 0;
@@ -2987,7 +3035,8 @@ void responCicle() {
   }
   const String reply = String(estat) + "|" + String(girant ? EstatActual + 1 : 0) + "|" +
                        String((int)fase) + "|" + String((int)cicle) + "|" +
-                       String((int)duradaCicleDs(NumeroEscenes)) + "|" + String(finalCicle());
+                       String((int)duradaCicleDs(NumeroEscenes)) + "|" + String(finalDesat()) + "|" +
+                       String(escenaFixa()) + "|" + String(editantEscena ? EscenaActiva : 0);
   replyText(88, reply.c_str());
 }
 
@@ -2998,8 +3047,8 @@ void engegaCicle() {
     ContinuarReproduccio();
     return;
   }
-  if (finalCicle() == 0) desaFinal(1);
-  posaModeAra(finalCicle());
+  if (finalDesat() == 0) desaMode(1);
+  posaModeAra(finalDesat() == 2 ? 2 : 1);
   V[12] = V[13] = 0;
   V[35] = 0;
   EstatPlay = "Play";
@@ -3014,28 +3063,57 @@ void pausaCicle() {
 }
 
 void aturaCicle() {
-  const bool girant = cicleGirant();
-  if (!girant && !(editantEscena && finalCicle() == 2)) return;
-  if (girant) PararReproduccio();
-  posaModeAra(finalCicle() == 2 ? 2 : 7);
-  aplicarSelector(0);
-  V[35] = 0;
-  V[9] = EscenaActiva = 1;
-  RecuperarValorsCanals();
+  if (!cicleGirant()) return;
+  PararReproduccio();
+  if (finalDesat() == 3) mostraEscenaFixa();
+  else mostraEscena1(finalDesat() == 2 ? 2 : 7);
 }
 
-void triaFinal(int mode) {
-  desaFinal(mode);
+void triaCicle(int mode) {
+  const int abans = finalDesat();
+  desaMode(mode);
   if (cicleGirant()) {
     if (EstatSelector == mode) return;
     posaModeAra(mode);
     cicloEnCurso = mode == 2;
     V[12] = V[13] = 0;  // ja no el porten les pantalles v2
-  } else if (mode == 2 && EstatSelector != 2 && !editantEscena) {
-    posaModeAra(2);
-    aplicarSelector(0);
-  } else if (mode == 1 && EstatSelector == 2) {
-    posaModeAra(7);
+  } else if (abans != mode && !editantEscena) {
+    mostraEscena1(mode == 2 ? 2 : 7);
+  }
+}
+
+void triaEscenaFixa(int escena) {
+  if (escenaFixa() == escena && !cicleGirant() && !editantEscena) return;
+  desaMode(modeEscenaFixa(escena));
+  if (cicleGirant()) PararReproduccio();
+  mostraEscenaFixa();
+}
+
+void fesElDesat() {
+  const int que = finalDesat();
+  if (!editantEscena) {
+    if (que == 1 || que == 2 ? cicleGirant() || EstatSelector == 2 : !cicleGirant()) {
+      if (EstatPlay == "Pausa") engegaCicle();
+      return;
+    }
+    if (cicleGirant()) PararReproduccio();
+  }
+  if (que == 3) mostraEscenaFixa();
+  else if (que == 1 && NumeroEscenes > 1) engegaCicle();
+  else mostraEscena1(que == 1 ? 3 : que == 2 ? 2 : 7);
+}
+
+// Mentre es configura una escena, el pessebre està parat: si ningú torna, que
+// no s'hi quedi.
+constexpr uint32_t CONFIGURACIO_ABANDONADA_MS = 5 * 60 * 1000UL;
+
+void vigilaConfiguracio() {
+  static uint32_t darrerAmbApp = 0;
+  if (!editantEscena || bleClientConnected) {
+    darrerAmbApp = millis();
+  } else if (millis() - darrerAmbApp >= CONFIGURACIO_ABANDONADA_MS) {
+    Serial.println(F("Configuració abandonada: es torna al que hi ha desat."));
+    fesElDesat();
   }
 }
 
@@ -3044,13 +3122,22 @@ void handleCicle(const String &rawInput) {
     aturaCicle();
   } else if (rawInput == "2") {
     pausaCicle();
+  } else if (rawInput == "desat") {
+    fesElDesat();
   } else if (rawInput == "1" || rawInput == "final|1" || rawInput == "final|2") {
     if (NumeroEscenes < 2) {
       replyError(88, "escenes");
       return;
     }
     if (rawInput == "1") engegaCicle();
-    else triaFinal(rawInput == "final|1" ? 1 : 2);
+    else triaCicle(rawInput == "final|1" ? 1 : 2);
+  } else if (rawInput.startsWith("final|3|")) {
+    const int escena = llegirEnter(rawInput.substring(8));
+    if (escena < 1 || escena > NumeroEscenes) {
+      replyError(88, "escena");
+      return;
+    }
+    triaEscenaFixa(escena);
   } else {
     replyError(88, "ordre");
     return;
@@ -3235,6 +3322,12 @@ void handleEventBulk(const String &rawInput) {
 
 void handleWrite(int index, float value) {
   if (index < 0 || index >= V_SIZE) return;
+  // L'app v2 pot triar el que ja s'està fent sense que sigui el que hi ha desat
+  // (p. ex. provant el cicle amb una escena fixa): també ho ha de desar.
+  if (index == 11) {
+    modeTriat = (int)value == EstatSelector &&
+                (Parametres.EstatSelector != EstatSelector || editantEscena);
+  }
   V[index] = value;
 }
 
@@ -3475,7 +3568,8 @@ void setup() {
   V[11] = Parametres.EstatSelector;
   EstatSelector = Parametres.EstatSelector;
 
-  aplicaMode();
+  if (escenaFixa() > ESCENES_V2) mostraEscenaFixa();
+  else aplicaMode();
 
   V[41] = 0;
   actualitzarModeLed();
@@ -3490,21 +3584,20 @@ void loop() {
   gestionarTestEvent();
   actualitzarModeLed();
   updateStatusLed();
+  vigilaConfiguracio();
 
   // Detectar canvi de selector principal (V11)
-  if (V[11] != EstatSelector) {
+  if (V[11] != EstatSelector || modeTriat) {
     Parametres.EstatSelector = EstatSelector = (int)V[11];
     editantEscena = false;
+    if (modeTriat) V[9] = EscenaActiva = 1;
+    modeTriat = false;
     V[10] = 0;
 
     PararReproduccio();
     markParamsDirty();
 
     aplicaMode();
-  }
-
-  if (EstatSelector == 1 && NumeroEscenes == 1) {
-    V[11] = 3;
   }
 
   if (EstatSelector == 1 && NumeroEscenes != 1 && EstatPlay != "Pausa") {

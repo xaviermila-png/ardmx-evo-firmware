@@ -47,16 +47,20 @@ mitjançant el protocol `!Vxx=val$` (framework Virtuino).
 - **No s'ha de fer servir en relés, motors ni màquines de fum.** El firmware no sap què hi ha
   connectat: és l'app qui no hi ha d'ensenyar el botó. Quan s'hi afegeixin, caldrà una altra prova.
 
-## El cicle (V88)
+## Què fa el pessebre i cicle (V88)
 
-- `V88=?` respon `estat|fase|temps_fase|temps_cicle|total|final`, en dècimes de segon. `V88=1`
-  engega o continua, `2` pausa i `0` atura. `V88=final|1` torna a començar i `V88=final|2` espera el
-  polsador. Repetir un missatge no canvia res. Detalls a `src/main.cpp`, secció «Cicle».
-- El final triat és el que mana en donar corrent. Si s'engega sense haver-lo triat, o amb una escena
-  fixa desada des de l'app v2, es desa «torna a començar».
-- Mentre es configura una escena (`V85`), el polsador no fa res. `V88=0` el torna a deixar a punt.
+- `V88=final|1` cicle automàtic, `V88=final|2` cicle amb polsador, `V88=final|3|escena` escena fixa
+  (1-8). Es desa, i és el que fa en donar corrent.
+- `V88=1` engega o continua, `2` pausa i `0` atura, sense desar res: amb una escena fixa, engegar és una
+  prova i en aturar hi torna. Excepció: si no hi havia res triat, engegar desa «cicle automàtic».
+- `V88=desat` surt de configurar una escena (`V85`) i fa el que hi ha desat. Si l'app es desconnecta
+  mentre es configura i passen 5 minuts sense que ningú es connecti, l'EVO ho fa sol.
+- `V88=?` respon `estat|fase|temps_fase|temps_cicle|total|final|escena_fixa|configurant`, amb els temps
+  en dècimes de segon. Detalls a `src/main.cpp`, secció «Què fa el pessebre i cicle».
+- Mentre es configura una escena, el polsador no fa res.
 - Reduir el nombre d'escenes (`V84=0|n`) ja no atura el cicle: si la fase on era ja no hi és, passa a
-  l'escena 1. Des de l'app v2 (`V18`) l'atura, com sempre.
+  l'escena 1. Si la que ja no hi és és l'escena fixa, passa a ser-ho la 1.
+- L'app v2 continua triant el mode amb V11 (1-7), i es desa. Una escena fixa de la 5 a la 8 hi surt com a 7.
 
 ## Instal·lar el firmware sense compilar
 
