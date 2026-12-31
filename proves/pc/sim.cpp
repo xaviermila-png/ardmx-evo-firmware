@@ -7,6 +7,8 @@
 //     ble <0|1>             talla o torna la connexió
 //     pin <0|1>             prem (0) o deixa anar (1) el polsador
 //     musica                ordres rebudes pel reproductor des de l'última consulta
+//     sona                  1 si el reproductor simulat està tocant
+//     hora                  rellotge simulat, en us des de l'arrencada
 //     paquets               mida de cada paquet de l'última resposta
 //     traca <canal> <us> <min> <max>   "t:valor" cada cop que canvia el canal
 //     corbes                empremta de interpolar() per a cada percentatge
@@ -14,7 +16,7 @@
 //     zona <nom>            empremta d'una zona NVS
 //     fi                    desa la NVS i surt
 // Variables: TALL=n (talla el corrent a la n-èsima escriptura a nvs3),
-// MUSICA=1 (hi ha reproductor), MTU=n, NVS3=corrupta|morta, RELLOTGE=us inicials, LLAVOR=n.
+// MUSICA=com va el reproductor (vegeu simulat/DFRobotDFPlayerMini.h), MTU=n, NVS3=corrupta|morta, RELLOTGE=us inicials, LLAVOR=n.
 #include FIRMWARE
 #include <iostream>
 #include <map>
@@ -111,11 +113,15 @@ int main(int argc, char **argv) {
       int si;
       e >> si;
       bleClientConnected = si;
+    } else if (o == "hora") {
+      std::cout << rellotgeUs;
     } else if (o == "pin") {
       e >> polsador;
     } else if (o == "musica") {
       std::cout << ordresMusica;
       ordresMusica.clear();
+    } else if (o == "sona") {
+      std::cout << (DFRobotDFPlayerMini::ell->estatAra == 1);
     } else if (o == "paquets") {
       for (int n : paquets) std::cout << n << " ";
     } else if (o == "traca") {

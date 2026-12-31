@@ -38,6 +38,11 @@ mitjançant el protocol `!Vxx=val$` (framework Virtuino).
 - Si `nvs3` falla o està malmesa, s'esborra només `nvs3` i es torna a convertir.
 - **Pendent per publicar la v3:** l'instal·lador només esborra `nvs` (`0x10000`). Per deixar la
   placa de fàbrica també haurà d'esborrar `nvs3` (`erase_region 0x320000 0x20000`).
+- Arrencada de la música (3.2.1): en donar corrent s'espera 5 s abans de reiniciar el
+  DFPlayer (si és massa aviat contesta, però no toca res; vist en maquinari real). Amb cançó o
+  sons programats, el cicle espera a l'escena 1 (uns 8 s) perquè llums i música comencin alhora.
+  3 s després de manar la cançó es comprova que soni; si no, es reinicia el mòdul un sol cop.
+  La v2.2 no ho té.
 - Proves sense placa: `python proves/pc/prova.py` (Windows amb Visual Studio Build Tools).
 
 ## «Prova» d'un element (V87)

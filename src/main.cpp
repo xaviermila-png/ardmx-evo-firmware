@@ -204,7 +204,7 @@ String buildIdentifyJson() {
   // El número major decideix quines pantalles obre l'app: 2 = les de sempre,
   // 3 = les de la versió 3. Les apps fins a la 2.4.0 no miren aquest camp per
   // l'EVO i obren les de sempre, que amb aquest firmware continuen anant bé.
-  String json = "{\"tipus\":\"ARDMX_EVO\",\"firmware\":\"3.2.0\",";
+  String json = "{\"tipus\":\"ARDMX_EVO\",\"firmware\":\"3.2.1\",";
   json += "\"num_canals_max\":510,\"pin\":";
   json += (storedPin.length() > 0) ? "true" : "false";
   json += ",\"escenes_max\":" + String(MAX_ESCENES);
@@ -476,92 +476,99 @@ class Reproductor {
   int pista;
   const int numCanciones = 4;
 
-  // Estat del reintent NO bloquejant (vegeu iniciarReintent()/
-  // comprovarReintentPendent()) — substitueix cridar intentarInicializar()
-  // (que fa un player->begin() capaç de quedar-se fins a 2.2s esperant
-  // resposta) cada cop que GestioDFPlayer() torna a provar. Només
-  // s'utilitza quan NO hi ha USB a l'arrencada (la primera inicialització,
-  // al constructor, sí que pot bloquejar un moment — passa un sol cop
-  // abans que loop() ni hagi començat, no és el problema).
-  bool esperantReintent = false;
-  uint32_t inicReintent = 0;
-  static const uint32_t TIMEOUT_REINTENT_MS = 2000;
+  // Preparació del mòdul per fases, sense bloquejar mai loop(). En donar
+  // corrent, primer cal deixar-lo engegar: confirmat en maquinari real que, si
+  // rep el reset abans d'un segon, contesta com si anés bé però no toca res
+  // fins que se'l torna a reiniciar.
+  enum Fase : uint8_t { REPOS, ESPERA_CORRENT, ESPERA_RESPOSTA, ABANS_VOLUM, ASSENTANT };
+  Fase fase = REPOS;
+  uint32_t iniciFaseMs = 0;
+  static const uint32_t CORRENT_MS = 5000;
+  static const uint32_t RESPOSTA_MS = 3000;
+  static const uint32_t ABANS_VOLUM_MS = 200;
+  // Marge perquè s'acabi d'assentar: sense això, la primera ordre play() es
+  // pot perdre en silenci (confirmat en maquinari real).
+  static const uint32_t ASSENTAR_MS = 1500;
+
+  int estatRebut = -1;     // resposta a demanaEstat(), -1 si encara no n'hi ha
+  bool haAcabat = false;   // la pista ha sonat fins al final
+
+  void posaFase(Fase f) {
+    fase = f;
+    iniciFaseMs = millis();
+  }
 
  public:
   Reproductor(HardwareSerial &serialPort) : inicializado(false), volumen(20), pista(1) {
     player = new DFRobotDFPlayerMini();
-    intentarInicializar(serialPort);
+    player->begin(serialPort, true, false);  // només hi lliga el port: no envia res
+    posaFase(ESPERA_CORRENT);
   }
 
-  bool intentarInicializar(HardwareSerial &serialPort) {
+  bool preparant() { return fase != REPOS; }
+
+  // Reinicia el mòdul. avancaPreparacio() en fa el seguiment.
+  void iniciaPreparacio() {
+    Serial.println(F("Intentant inicialitzar DFPlayer Mini..."));
     inicializado = false;
-
-    Serial.println(F("Intentant inicialitzar DFPlayer Mini..."));
-
-    if (!player->begin(serialPort)) {
-      inicializado = false;
-      dfplayerUSBDisponible = false;
-      Serial.println(F("DFPlayer no disponible. Sortida d'audio en repòs."));
-      return false;
-    }
-
-    inicializado = true;
-    player->volume(volumen);
-    dfplayerUSBDisponible = true;
-
-    // Marge perquè el DFPlayer s'acabi d'assentar just després de begin()
-    // — confirmat en maquinari real que, sense això, la primera ordre
-    // play() immediatament posterior es pot perdre en silenci.
-    delay(1500);
-
-    Serial.println(F("DFPlayer Mini inicialitzat correctament."));
-    return true;
-  }
-
-  // Comença una comprovació de si el DFPlayer ja respon, SENSE bloquejar:
-  // envia el reset i torna de seguida — comprovarReintentPendent() fa el
-  // seguiment en voltes posteriors de loop(). El _serial intern ja va
-  // quedar lligat al constructor (primera crida a intentarInicializar()),
-  // així que no cal tornar a cridar begin().
-  void iniciarReintent(HardwareSerial &serialPort) {
-    if (esperantReintent) return;
-    Serial.println(F("Intentant inicialitzar DFPlayer Mini..."));
+    // En engegar-se el mòdul avisa tot sol: que no sembli la resposta al reset.
+    while (player->available()) player->readType();
+    // Si l'última ordre no va tenir resposta, la llibreria s'hi estaria mig
+    // segon esperant-la, amb els llums congelats.
+    player->_isSending = false;
     player->reset();
-    esperantReintent = true;
-    inicReintent = millis();
+    posaFase(ESPERA_RESPOSTA);
   }
 
-  // Cal cridar-ho a cada volta de loop() mentre esperantReintent sigui
-  // true. Torna true quan la comprovació ja ha acabat (amb èxit o sense) —
-  // false mentre encara espera resposta, sense haver fet cap espera
-  // bloquejant pròpia.
-  bool comprovarReintentPendent() {
-    if (!esperantReintent) return true;
-
-    if (player->available()) {
-      const uint8_t tipus = player->readType();
-      if (tipus == DFPlayerCardOnline || tipus == DFPlayerUSBOnline) {
+  // Cal cridar-ho a cada volta de loop() mentre preparant(). Torna true quan
+  // s'ha acabat, amb èxit (estaInicializado()) o sense.
+  bool avancaPreparacio() {
+    const uint32_t fa = millis() - iniciFaseMs;
+    switch (fase) {
+      case ESPERA_CORRENT:
+        if (fa >= CORRENT_MS) iniciaPreparacio();
+        return false;
+      case ESPERA_RESPOSTA:
+        while (player->available()) {
+          const uint8_t tipus = player->readType();
+          if (tipus == DFPlayerCardOnline || tipus == DFPlayerUSBOnline) {
+            posaFase(ABANS_VOLUM);
+            return false;
+          }
+        }
+        if (fa < RESPOSTA_MS) return false;
+        fase = REPOS;
+        dfplayerUSBDisponible = false;
+        Serial.println(F("DFPlayer no disponible. Sortida d'audio en repòs."));
+        return true;
+      case ABANS_VOLUM:
+        if (fa >= ABANS_VOLUM_MS) {
+          player->volume(volumen);
+          posaFase(ASSENTANT);
+        }
+        return false;
+      case ASSENTANT:
+        if (fa < ASSENTAR_MS) return false;
+        fase = REPOS;
         inicializado = true;
-        player->volume(volumen);
         dfplayerUSBDisponible = true;
-        esperantReintent = false;
         Serial.println(F("DFPlayer Mini inicialitzat correctament."));
         return true;
-      }
+      default:
+        return true;
     }
-
-    if (millis() - inicReintent >= TIMEOUT_REINTENT_MS) {
-      inicializado = false;
-      dfplayerUSBDisponible = false;
-      esperantReintent = false;
-      Serial.println(F("DFPlayer no disponible. Sortida d'audio en repòs."));
-      return true;
-    }
-
-    return false;
   }
 
-  bool teReintentPendent() { return esperantReintent; }
+  // Pregunta si està tocant sense esperar la resposta, que arriba a
+  // comprobarEventos(): readState() de la llibreria bloquejaria loop().
+  void demanaEstat(HardwareSerial &serialPort) {
+    static const uint8_t PREGUNTA[] = {0x7E, 0xFF, 0x06, 0x42, 0x00, 0x00, 0x00, 0xFE, 0xB9, 0xEF};
+    estatRebut = -1;
+    serialPort.write(PREGUNTA, sizeof(PREGUNTA));
+  }
+  int estat() { return estatRebut; }
+  bool acabada() { return haAcabat; }
+  void oblidaAcabada() { haAcabat = false; }
 
   // Consulta (sense bloquejar) events del DFPlayer (inserció/extracció
   // d'USB...). Es crida a cada volta del loop() — no es torna a
@@ -584,6 +591,12 @@ class Reproductor {
           player->stop();
           Serial.println(F("DFPlayer: USB extret. Reproducció aturada."));
           break;
+        case DFPlayerPlayFinished:
+          haAcabat = true;
+          break;
+        case DFPlayerFeedBack:
+          if (player->readCommand() == 0x42) estatRebut = player->read();
+          break;
         default:
           break;
       }
@@ -601,8 +614,9 @@ class Reproductor {
 
   void ajustarVolumen(int nuevoVolumen) {
     if (nuevoVolumen < 0 || nuevoVolumen > 30) return;
+    if (nuevoVolumen == volumen) return;
     volumen = nuevoVolumen;
-    if (!inicializado) return;
+    if (!inicializado && fase != ASSENTANT) return;  // s'enviarà en preparar-lo
     player->volume(volumen);
   }
 
@@ -642,6 +656,15 @@ class Reproductor {
 };
 
 Reproductor *miReproductor;
+
+// ---- La música i el cicle ----
+bool reproductorArrencant = true;  // encara no se sap si hi ha reproductor
+bool cicleEsperaMusica = false;    // el cicle és a l'escena 1 fins que se sàpiga
+bool cancoPendent = false;         // toca posar la cançó quan estigui preparat
+bool cancoPerComprovar = false;    // manada, però encara no se sap si sona
+bool estatDemanat = false;
+uint32_t cancoMs = 0, estatDemanatMs = 0;
+uint8_t fallades = 0;  // comprovacions seguides en què no sonava
 
 // ---------------------------------------------------------------------------
 // Canals — funcions equivalents a la classe CanalDMX del Mega, adaptades a
@@ -1352,38 +1375,98 @@ bool PrepararReproductorSiCal() {
   return miReproductor->estaInicializado() && dfplayerUSBDisponible;
 }
 
+// En donar corrent, el cicle espera el reproductor perquè llums i música
+// comencin alhora. Sense cançó ni sons programats no espera res.
+bool esperaReproductor() {
+  if (!reproductorArrencant) return false;
+  if (MusicaMP3 > 0) return true;
+  for (const EventData &ev : events) {
+    if (ev.pistaSo > 0) return true;
+  }
+  return false;
+}
+
+void oblidaCanco() { cicleEsperaMusica = cancoPendent = cancoPerComprovar = false; }
+
+void tocaCanco() {
+  miReproductor->reproducir(MusicaMP3);
+  cancoPendent = false;
+  cancoPerComprovar = fallades < 2;
+  estatDemanat = false;
+  cancoMs = millis();
+}
+
+// El mòdul pot contestar que tot va bé i no tocar res. Uns segons després de
+// manar la cançó se li pregunta; si no toca, es reinicia i es torna a provar un
+// sol cop. Si tampoc, no s'hi insisteix fins que es torni a donar corrent: hi
+// pot haver mòduls que toquin però no sàpiguen contestar.
+void comprovaCanco() {
+  constexpr uint32_t COMPROVA_MS = 3000, RESPOSTA_MS = 1000;
+  if (!cancoPerComprovar) return;
+  if (!dfplayerUSBDisponible) {
+    cancoPerComprovar = false;
+    return;
+  }
+  if (EstatPlay == "Pausa" || eventSoActiu != -1) {
+    estatDemanat = false;
+    cancoMs = millis();
+    return;
+  }
+  if (!estatDemanat) {
+    if (millis() - cancoMs < 500) miReproductor->oblidaAcabada();  // la d'abans
+    if (millis() - cancoMs < COMPROVA_MS) return;
+    miReproductor->demanaEstat(dfSerial);
+    estatDemanat = true;
+    estatDemanatMs = millis();
+    return;
+  }
+  const int estat = miReproductor->estat();
+  if (estat == -1 && millis() - estatDemanatMs < RESPOSTA_MS) return;
+
+  cancoPerComprovar = false;
+  if ((estat != -1 && (estat & 0xFF) == 1) || miReproductor->acabada()) {
+    if (fallades > 0) Serial.println(F("DFPlayer: ara la cançó sona."));
+    fallades = 0;
+    return;
+  }
+  Serial.print(F("DFPlayer: la cançó no sona, estat "));
+  Serial.println(estat);
+  if (++fallades == 1) {
+    cancoPendent = true;
+    miReproductor->iniciaPreparacio();
+  }
+}
+
+void NouCicle();
+
 void GestioDFPlayer() {
-  if (MusicaMP3 <= 0) return;
-
-  if (miReproductor->estaInicializado()) {
-    miReproductor->comprobarEventos();
-    return;
+  inicialitzantUSB = miReproductor->preparant() && (MusicaMP3 > 0 || esperaReproductor());
+  if (miReproductor->preparant()) {
+    if (miReproductor->avancaPreparacio()) {
+      reproductorArrencant = inicialitzantUSB = false;
+      if (!miReproductor->estaInicializado()) cancoPendent = false;
+    }
+  } else if (MusicaMP3 > 0) {
+    if (miReproductor->estaInicializado()) {
+      miReproductor->comprobarEventos();
+      comprovaCanco();
+    } else {
+      const uint32_t REINTENT_DFPLAYER_MS = 5000;
+      static uint32_t ultimReintent = 0;
+      if (millis() - ultimReintent >= REINTENT_DFPLAYER_MS) {
+        ultimReintent = millis();
+        miReproductor->iniciaPreparacio();
+      }
+    }
   }
 
-  // Reintent en curs (iniciat en una volta anterior): mira si ja ha
-  // arribat resposta o ha passat el temps d'espera, sense bloquejar gens
-  // — abans aquí es cridava intentarInicializar(), que podia deixar
-  // loop() (i per tant el DMX, les transicions, la recepció BLE...)
-  // congelat fins a 2,2 segons cada vegada que no hi havia USB. Confirmat
-  // en maquinari real: això feia pausar-se la fosa d'una transició en
-  // marxa cada cop que passava.
-  if (miReproductor->teReintentPendent()) {
-    if (!miReproductor->comprovarReintentPendent()) return;
-    inicialitzantUSB = false;
-    dfplayerUSBDisponible = miReproductor->estaInicializado();
-    actualitzarModeLed();
-    return;
+  if (EstatPlay == "Pausa") return;
+  if (cicleEsperaMusica && !esperaReproductor()) {
+    NouCicle();
+  } else if (cancoPendent && !miReproductor->preparant()) {
+    if (PrepararReproductorSiCal()) tocaCanco();
+    cancoPendent = false;
   }
-
-  const uint32_t REINTENT_DFPLAYER_MS = 5000;
-  static uint32_t ultimReintent = 0;
-  if (millis() - ultimReintent < REINTENT_DFPLAYER_MS) return;
-  ultimReintent = millis();
-
-  inicialitzantUSB = true;
-  actualitzarModeLed();
-
-  miReproductor->iniciarReintent(dfSerial);
 }
 
 uint64_t duradaFaseUs(int fase) { return Parametres.durades[fase] * 100000ULL; }
@@ -1593,16 +1676,26 @@ void NouCicle() {
   }
 
   EstatActual = 0;
+  oblidaCanco();
+  cicleEsperaMusica = esperaReproductor();
 
-  Serial.print(F("Inici Nou Cicle. Estat inicial = "));
-  Serial.print(EstatActual);
-  Serial.print(F(" MusicaMP3 = "));
-  Serial.println(MusicaMP3);
+  if (cicleEsperaMusica) {
+    Serial.println(F("El cicle espera el reproductor a l'escena 1"));
+  } else {
+    Serial.print(F("Inici Nou Cicle. Estat inicial = "));
+    Serial.print(EstatActual);
+    Serial.print(F(" MusicaMP3 = "));
+    Serial.println(MusicaMP3);
+  }
 
   resetEvents();
 
-  if (PrepararReproductorSiCal()) {
-    miReproductor->reproducir(MusicaMP3);
+  if (cicleEsperaMusica) {
+    // GestioDFPlayer() el tornarà a començar
+  } else if (PrepararReproductorSiCal()) {
+    tocaCanco();
+  } else {
+    cancoPendent = MusicaMP3 > 0 && miReproductor->preparant();
   }
 
   for (int i = 0; i < numeroCanals; i++) {
@@ -1623,6 +1716,7 @@ void PararReproduccio() {
   V[14] = 0;
   V[10] = 0;
   cicloEnCurso = false;
+  oblidaCanco();
 
   EstatActual = 0;
   estatMostrat = 0;
@@ -1674,6 +1768,10 @@ bool CanviEstat() {
 
 void AvancarCicleSiCal() {
   const uint64_t ara = esp_timer_get_time();
+  if (cicleEsperaMusica) {
+    iniciCicle = iniciFase = ara;
+    return;
+  }
   tempsActualEstat = ara - iniciFase;
   tempsActualCicle = ara - iniciCicle;
   V[14] = (uint32_t)(tempsActualCicle / 1000000ULL);
@@ -1713,7 +1811,7 @@ void PausarReproduccio() {
 void ContinuarReproduccio() {
   text1 = ">> reproduint <<";
   EstatPlay = "Play";
-  miReproductor->reanudar();
+  if (!cicleEsperaMusica && !cancoPendent) miReproductor->reanudar();
 
   const uint64_t pausaDuracio = esp_timer_get_time() - pausaCicleInici;
   iniciFase += pausaDuracio;

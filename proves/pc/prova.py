@@ -184,6 +184,7 @@ def prova_percentatges(p):
             e.v('50=4'); e.v(f'18={esc}'); e.run(1); e.v('50=1'); e.run()
             for f in range(esc * 2):
                 e.v(f'{21 + f}={10 * (f + 1)}'); e.run()
+            e.run(9)  # que ja se sàpiga si hi ha reproductor
             e.v('12=1')
         # voltes de 10 ms justos: la v2.2 no perd cap pas i cada 10 ms és un 0,1 %
         # Mostra 0 % de cada transició: la v2.2 encara no l'ha calculada (triga 10 ms)
@@ -354,7 +355,7 @@ def prova_missatges(p):
     mal = {q: e.v(q) for q, m in casos.items() if e.v(q) != 'ERROR|' + m}
     p.igual(mal, {}, f'{len(casos)} missatges dolents: ERROR|motiu')
     p.igual(tot(), a, 'I cap no ha canviat res')
-    p.igual(e.v('64=?'), '{"tipus":"ARDMX_EVO","firmware":"3.2.0","num_canals_max":510,"pin":false,"escenes_max":8,"dispositius_max":32}', 'V64 amb escenes_max i dispositius_max')
+    p.igual(e.v('64=?'), '{"tipus":"ARDMX_EVO","firmware":"3.2.1","num_canals_max":510,"pin":false,"escenes_max":8,"dispositius_max":32}', 'V64 amb escenes_max i dispositius_max')
     p.ok(e.v('84=2|' + 'à' * 20 + '|5|5').split('|')[1] == 'à' * 12, 'Nom d\'escena: 24 bytes, sense partir accents')
     e.v('84=0|4'); e.v('84=8|x|41000|900'); p.igual([e.v('84=0|8'), e.v('84=?')], ['ERROR|cicle', '0|4|8'], 'Afegir escenes que farien passar de 70 minuts es refusa')
     e.mata()
@@ -772,13 +773,13 @@ def prova_v88_musica(p):
             e = Evo(versio, p.d / f'{nom}{ev}', MUSICA=1); e.v('11=7'); e.v('50=4'); e.v('00=3'); e.run(1); e.v('50=1'); e.run(1)
             for f in range(8): e.v(f'{21 + f}={(f + 1) * 2}'); e.run()
             if ev: e.v('77=0|1|2|5|0|0')
-            e.run(1); e.o('musica'); x = []
+            e.run(9); e.o('musica'); x = []
             for m in ordres: e.v(m); e.run(3.5 if m == '12=1' or m == '88=1' else 1); x.append(e.o('musica').split())
             r[nom, ev] = x; e.mata()
     p.igual(r['V88', 0], [['toca3'], ['pausa'], ['segueix'], ['atura']], 'Música: engegar, pausar, continuar i aturar')
     p.igual([r['V88', 0], r['V88', 1]], [r['v2', 0], r['v2', 1]], 'Les mateixes ordres que des de les pantalles v2, amb i sense events de so')
     p.igual([r['V88', 0], r['V88', 1]], [r['v2.2', 0], r['v2.2', 1]], 'I que el firmware v2.2')
-    e = amb_cicle(p, 'm', MUSICA=1); e.v('50=4'); e.v('00=2'); e.run(1); e.o('musica'); e.v('88=1'); e.run(18.5)
+    e = amb_cicle(p, 'm', MUSICA=1); e.v('50=4'); e.v('00=2'); e.run(9); e.o('musica'); e.v('88=1'); e.run(18.5)
     p.igual(e.o('musica').split(), ['toca2'] * 3, 'A cada volta torna a començar la cançó')
     for m in ('88=1', '88=1'): e.v(m)
     e.v('88=2'); e.v('88=2'); e.v('88=0'); e.v('88=0'); p.igual(e.o('musica').split(), ['pausa', 'atura'], 'Repetir missatges no repeteix ordres a la música')
@@ -804,7 +805,7 @@ def prova_v88_canvis(p):
                     if c != (3 if final == 2 else 1): mal.append(('penjat', final, pausa, f, n, c))
                     e.mata()
     p.igual(mal, [], 'Passar de 8 a 2, 3 o 7 escenes des de cada fase, en marxa i en pausa: segueix, o va a l\'escena 1 si la fase ja no hi és')
-    e = amb_cicle(p, 'mus', 3, MUSICA=1); e.v('50=4'); e.v('00=2'); e.run(1); e.v('88=1'); e.run(7); e.v('88=2'); e.run(60); e.o('musica'); e.v('84=0|2'); a = [e.o('musica').split(), cicle(e)[:3]]
+    e = amb_cicle(p, 'mus', 3, MUSICA=1); e.v('50=4'); e.v('00=2'); e.run(9); e.v('88=1'); e.run(7); e.v('88=2'); e.run(60); e.o('musica'); e.v('84=0|2'); a = [e.o('musica').split(), cicle(e)[:3]]
     e.run(5); e.v('88=1'); e.run(1, 1000, 1000); b = cicle(e); p.ok(a == [['toca2', 'pausa'], [2, 1, 0]] and b[:2] == [1, 1] and b[2] in (9, 10), 'El mateix després d\'una pausa llarga: espera a l\'escena 1 amb la música en pausa, i continua des del principi', (a, b)); e.mata()
     e = a_fase('u', 5); e.v('84=0|1'); e.run(3); p.igual([cicle(e)[:2], e.val(1, 1)], [[0, 0], [10]], 'Reduir a una sola escena en marxa: s\'atura a l\'escena 1'); e.mata()
     e = amb_cicle(p, 'v2', 4); e.v('50=1'); e.run(); e.v('12=1'); e.run(6.5); e.v('50=4'); e.v('18=2'); e.run(.1); p.igual([cicle(e)[0], e.v('84=?')], [0, '0|2|8'], 'Reduir-les des de l\'app v2 atura el cicle, com sempre'); e.mata()
@@ -976,6 +977,69 @@ def prova_v88_app_v2(p):
         for m in ordre: e.v(f'11={m}'); e.run(2.5, 1000, 1000); x += [e.val(1, 1), e.v('11=?'), e.v('09=?'), e.v('10=?')]
         res.append(x); e.mata()
     p.igual(res[1], res[0], '40 canvis de mode seguits des de l\'app v2: igual que el firmware 3.1')
+
+
+def arrenca(p, nom, canco=2, final='1', ev=None, versio='nova', **k):
+    """Un EVO amb la cançó i el final desats, acabat d'engegar."""
+    if versio == 'nova':
+        e = amb_cicle(p, nom); e.v(f'88=final|{final}'); e.v('88=desat')
+        if ev: e.v('77=' + ev)
+        e.v('11=7'); e.run(.1); e.v('50=4'); e.v(f'00={canco}'); e.v('16=13'); e.run(.1); e.v('50=0'); e.v(f'88=final|{final}')
+    else:
+        e = Evo(versio, p.d / nom); omple_v2(e, 1, 12); e.v('11=7'); e.v('50=4'); e.v(f'00={canco}'); e.run(1); e.v('11=1')
+    e.fi()
+    return Evo(versio, p.d / nom, **k)
+
+
+def prova_musica_arrencada(p):
+    e = arrenca(p, 'v', versio='v22', MUSICA='fred'); e.run(20); p.igual(e.o('sona'), '0', 'La v2.2, engegada alhora que el reproductor: no sona (la fallada de la placa)'); e.mata()
+    e = arrenca(p, 'f', MUSICA='fred', VOLUM=1); e.run(4); a = [cicle(e)[:4], e.val(1, 1), e.o('sona')]; e.run(3.4, 1000, 1000)
+    a += [cicle(e)[:4]]; e.run(1, 1000, 1000); c = cicle(e); a += [c[:2], 5 <= c[2] <= 9, e.o('sona'), e.o('musica').split()]
+    p.igual(a, [[1, 1, 0, 0], [10], '0', [1, 1, 0, 0], [1, 1], True, '1', ['volum13', 'toca2']], 'La nova: espera a l\'escena 1, i als 7,6 s comencen alhora cicle i música, amb el volum desat')
+    e.run(300, 5000, 5000); p.igual(set(e.o('musica').split()), {'toca2'}, 'I en 5 minuts no reinicia mai el reproductor'); e.mata()
+    e = arrenca(p, 's', 0, MUSICA='fred'); e.run(1); p.igual(cicle(e)[:2] + [cicle(e)[2] >= 9], [1, 1, True], 'Sense cançó no espera'); e.mata()
+    e = arrenca(p, 'e', 0, ev='0|1|2|5|0|0', MUSICA='fred'); e.run(6.5); a = cicle(e)[:4]; e.run(3); p.igual([a, e.o('musica').split()], [[1, 1, 0, 0], ['so5']], 'Sense cançó però amb un so programat, sí: el so de la primera volta no es perd'); e.mata()
+    e = arrenca(p, 'x', final='3|2', MUSICA='fred'); e.run(1); p.igual([cicle(e)[0], e.val(1, 1)], [0, [100]], 'Una escena fixa surt de seguida'); e.run(20); p.igual(e.o('musica'), '', 'I no engega cap cançó'); e.mata()
+    e = arrenca(p, 'n', MUSICA='cap'); e.run(7.5); a = cicle(e)[:4]; e.run(1.5); p.igual([a, cicle(e)[:2], cicle(e)[2] >= 5], [[1, 1, 0, 0], [1, 1], True], 'Sense reproductor: als 8 s el cicle comença igualment'); e.mata()
+    e = arrenca(p, 'l', MUSICA='lent'); e.run(12); a = [cicle(e)[0], e.o('sona')]; e.run(30); p.igual([a, e.o('sona')], [[1, '0'], '1'], 'Un que triga 20 s a respondre: el cicle no l\'espera, i la cançó entra en una volta següent'); e.mata()
+    r = []
+    for v in (VELLA, 'nova'):
+        e = amb_cicle(p, 'g' + v, MUSICA='cap') if v == 'nova' else Evo(v, p.d / v, MUSICA='cap')
+        e.v('11=7'); e.v('50=4'); e.v('00=2'); e.run(30, 1000, 1000); t = int(e.o('hora')); e.run(60, 1000, 1000)
+        n = int(e.o('traca 1 20000000 1000 1000') and 0); m = 0; ant = int(e.o('hora'))
+        for _ in range(12000):
+            e.o('run 1000 1000 1000'); ara = int(e.o('hora')); m = max(m, ara - ant); ant = ara
+        r.append(m); e.mata()
+    p.ok(r[0] >= 500000 and r[1] <= 2000, 'Sense reproductor i amb cançó triada, la volta més llarga de loop() passa de mig segon (3.1) a res', r)
+
+
+def prova_musica_encallada(p):
+    def sense(x): return [m for m in x if m != 'reset']
+    e = arrenca(p, 'e', MUSICA='encallat', RESETS=1); e.run(10); a = [e.o('sona'), e.o('musica').split()]; e.run(5); a += [e.o('sona'), e.o('musica').split()]
+    p.igual(a, ['0', ['reset', 'toca2'], '1', ['reset', 'toca2']], 'Si no sona, el reinicia i torna a posar la cançó'); e.run(120); p.igual(set(e.o('musica').split()), {'toca2'}, 'Un cop sona, no el torna a reiniciar'); e.mata()
+    for com, n, sona in (('mai', 2, '0'), ('clon', 2, '1'), ('curta', 1, '0'), ('1', 1, '1')):
+        e = arrenca(p, com, MUSICA=com, RESETS=1); e.run(20); a = e.o('musica').split(); e.run(300, 5000, 5000); b = e.o('musica').split()
+        t = {'mai': 'Un que no toca mai: només ho torna a provar un cop', 'clon': 'Un que toca però no sap dir-ho: només el talla un cop, a la primera volta', 'curta': 'Una cançó de 2 s no es confon amb una fallada', '1': 'Un que va bé: cap reinici'}[com]
+        p.igual([a.count('reset'), set(b), e.o('sona') if com != 'curta' else '0', cicle(e)[0]], [n, {'toca2'}, sona, 1], t); e.mata()
+    r = []
+    for com in ('1', 'encallat'):
+        e = arrenca(p, 'd' + com, MUSICA=com); x = []; e.run(7, 1000, 1000)
+        for _ in range(200): e.run(.1, 1000, 1000); x += e.val(1, 1)
+        r.append(x); e.mata()
+    p.igual(r[1], r[0], 'Mentre el reinicia, els llums fan exactament el mateix')
+    e = arrenca(p, 'p', MUSICA='encallat'); e.run(11.5); e.v('88=2'); e.run(10); a = [e.o('sona')]; e.o('musica'); e.v('88=1'); e.run(.5); p.igual(a + [e.o('sona'), e.o('musica').split()], ['0', '1', ['toca2']], 'En pausa mentre el reinicia: no sona fins que es continua'); e.mata()
+    e = arrenca(p, 'a', MUSICA='encallat'); e.run(11.5); e.v('88=0'); e.run(10); p.igual([e.o('sona'), cicle(e)[0]], ['0', 0], 'Aturar el cicle mentre el reinicia: no comença a sonar sol'); e.mata()
+    e = arrenca(p, 'v', ev='0|2|3|5|0|0', MUSICA=1, RESETS=1); e.run(20); x = e.o('musica').split(); p.igual(x.count('reset'), 1, 'Un so programat durant la comprovació no la confon'); e.mata()
+
+
+def prova_musica_espera(p):
+    for nom, m, bo in (('pausa', '88=2', [2, 1, 0, 0]), ('atura', '88=0', [0, 0, 0, 0]), ('config', '85=2', [0, 0, 0, 0]), ('fixa', '88=final|3|2', [0, 0, 0, 0])):
+        e = arrenca(p, nom, MUSICA='fred'); e.run(2); e.v(m); e.run(20); p.igual([cicle(e)[:4], e.o('sona')], [bo, '0'], f'Mentre espera la música, {m}: ni el cicle ni la cançó comencen sols')
+        if nom == 'pausa': e.o('musica'); e.v('88=1'); e.run(1, 1000, 1000); c = cicle(e); p.igual([c[:2], 9 <= c[2] <= 11, e.o('musica').split()], [[1, 1], True, ['toca2']], 'I en continuar comencen alhora')
+        e.mata()
+    e = arrenca(p, 'b', final='2', MUSICA='fred'); e.run(2); prem(e); a = cicle(e)[:4]; e.run(6.5, 1000, 1000); c = cicle(e); p.igual([a, c[:2], c[2] <= 11, e.o('sona')], [[1, 1, 0, 0], [1, 1], True, '1'], 'Polsador premut mentre s\'engega: comença tot alhora quan la música està a punt'); e.mata()
+    e = arrenca(p, 'c', MUSICA='fred'); e.run(2); e.v('88=0'); e.v('11=7'); e.v('50=4'); e.v('00=0'); e.run(.1); e.v('50=0'); e.v('88=1'); e.run(1); p.igual(cicle(e)[2] >= 9, True, 'Si es treu la cançó, ja no espera'); e.mata()
+    e = arrenca(p, 'u', MUSICA='fred'); e.run(1); e.v('84=0|1'); e.run(15); p.igual(e.val(1, 1), [10], 'Reduir a una escena mentre espera: es queda a l\'escena 1'); e.mata()
 
 
 if __name__ == '__main__':

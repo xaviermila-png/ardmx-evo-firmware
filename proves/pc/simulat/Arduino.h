@@ -68,9 +68,11 @@ struct SerieSimulada {
   template <class... A> void printf(const char *f, A... a) { if (mostra) fprintf(stderr, f, a...); }
 };
 extern SerieSimulada Serial;
+inline std::string serieEscrit;  // el que s'envia al reproductor sense la llibreria
 struct HardwareSerial {
   HardwareSerial(int) {}
   void begin(int, int, int, int) {}
+  void write(const uint8_t *d, size_t n) { serieEscrit.append((const char *)d, n); }
 };
 
 typedef int esp_err_t;
