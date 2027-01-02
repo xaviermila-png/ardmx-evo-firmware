@@ -94,9 +94,11 @@
   Maquinari:
     - MAX485 (direcció automàtica) per DMX: GPIO22=TX, GPIO21=RX (no usat),
       UART DMX_NUM_1 (mai DMX_NUM_2, vegeu la nota a dmxInit()).
-    - DFPlayer Mini per UART1: GPIO17 (TX ESP32, amb resistència sèrie
-      ~1kΩ) -> RX DFPlayer; TX DFPlayer -> divisor de tensió (1kΩ+2kΩ) ->
-      GPIO16 (RX ESP32). Alimentat a 5V.
+    - DFPlayer Mini per UART1, alimentat a 5V:
+        D17 (GPIO17, TX ESP32) -> resistència d'1kΩ -> RX DFPlayer. A la PCB,
+        D17 també va a GND amb una de 2kΩ: no és necessària amb l'ESP32, que
+        treballa a 3,3V, però no fa mal.
+        TX DFPlayer -> D16 (GPIO16, RX ESP32), directe, sense divisor.
     - LED d'estat a GPIO2 (resistència 220-330Ω en sèrie).
     - Trigger extern (mode manual, EstatSelector==2) a GPIO4, INPUT_PULLUP.
 */

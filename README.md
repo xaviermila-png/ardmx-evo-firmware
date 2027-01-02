@@ -14,7 +14,9 @@ mitjançant el protocol `!Vxx=val$` (framework Virtuino).
 - ESP32 DevKit V1 (WROOM-32), Bluetooth Low Energy (BLE/GATT — migrat de Bluetooth
   Classic/SPP el 2026-08, iOS no permet Classic a apps de tercers sense certificació MFi)
 - MAX485 amb direcció automàtica per maquinari (DMX per UART, `DMX_NUM_1`)
-- DFPlayer Mini per UART1 (nivells adaptats: divisor de tensió a la línia RX de l'ESP32)
+- DFPlayer Mini per UART1:
+  - D17 (TX de l'ESP32) → resistència d'1 kΩ → RX del DFPlayer. A la PCB, D17 també va a GND amb una resistència de 2 kΩ: no és necessària amb l'ESP32, que treballa a 3,3 V, però no fa mal.
+  - TX del DFPlayer → D16 (RX de l'ESP32), directe, sense divisor.
 - Trigger extern (mode Manual) a GPIO4, `INPUT_PULLUP`
 - Persistència NVS (partició integrada de l'ESP32, sense EEPROM externa, ampliada a 64 KB)
 
